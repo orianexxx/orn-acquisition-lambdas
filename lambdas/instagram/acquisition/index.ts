@@ -1,0 +1,474 @@
+import axios, { AxiosError } from 'axios';
+import pLimit from 'p-limit';
+import { Pool } from 'pg';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import dotenv from 'dotenv';
+
+// Load environment variables
+dotenv.config();
+
+// Constants and configuration
+const MONTHS_AGO             = Number(process.env.LOOKBACK_MONTHS         || 3);
+const RETRIES                = Number(process.env.RETRIES                || 3);
+const S3_BUCKET              = process.env.AWS_S3_BUCKET                || 'oriane-contents';
+const S3_REGION              = process.env.AWS_S3_REGION                || 'us-east-1';
+const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
+const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true';
+
+const MAX_VIDEO_DURATION     = Number(process.env.MAX_VIDEO_DURATION       || 300);  // seconds
+const VIDEO_QUALITY          = Number(process.env.VIDEO_QUALITY            || 720);  // px width
+const DOWNLOAD_CONCURRENCY   = Number(process.env.DOWNLOAD_CONCURRENCY     || 2);
+const limit                  = pLimit(DOWNLOAD_CONCURRENCY);
+
+// Database pool (Aurora Postgres)
+const pool = new Pool({
+  host:     process.env.DB_HOST,
+  port:     Number(process.env.DB_PORT || 5432),
+  user:     process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
+  ssl: {
+    rejectUnauthorized: false, // AWS RDS requires SSL but uses self-signed certs
+  },
+});
+
+// Sleep helper
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Hiker API client
+const hikerApiClient = axios.create({
+  baseURL: process.env.HIKER_API_URL,
+  headers: {
+    'x-access-key': process.env.HIKER_API_KEY!,
+    'Content-Type': 'application/json',
+  },
+  maxRedirects: 3,
+  timeout: 30_000,
+});
+
+// S3 client
+const isLambda = !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+const s3Client = isLambda
+  ? new S3Client({ region: S3_REGION })
+  : new S3Client({
+      region: S3_REGION,
+      credentials: {
+        accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+      },
+    });
+
+// Types
+interface Reel {
+  media: {
+    pk: string;
+    taken_at: number;
+    code: string;
+    caption?: { text?: string };
+    like_count?: number;
+    comment_count?: number;
+    ig_play_count?: number;
+    reshare_count?: number;
+    user?: { username?: string; pk: string };
+    coauthor_producers?: { username: string }[];
+    video_duration?: number;
+    video_versions?: { width: number; url: string }[];
+    image_versions2?: { candidates?: { url: string }[] };
+  };
+}
+
+interface HikerApiResponse {
+  response: { items: Reel[] };
+  next_page_id?: string;
+}
+
+// Error handler for Hiker API
+async function handleApiError(error: AxiosError, op: string): Promise<boolean> {
+  if (error.response?.status === 404) return true;
+  console.error(`Error during ${op}:`, error.message);
+  return false;
+}
+
+// Store full Hiker API collection response as metadata in S3
+async function storeCollectionMetadata(apiResponse: HikerApiResponse, userId: string, pageId?: string): Promise<string | null> {
+  try {
+    const pageIdentifier = pageId ? `_page_${pageId}` : '_page_1';
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    console.log(`📄 Storing collection metadata for user ${userId}${pageIdentifier}`);
+    
+    // Generate S3 key for collection metadata
+    const s3Key = `instagram/acquisition/${userId}/collections/${timestamp}${pageIdentifier}_metadata.json`;
+    
+    // Prepare metadata with timestamp
+    const metadata = {
+      ...apiResponse,
+      storedAt: new Date().toISOString(),
+      source: 'hiker-api',
+      version: '1.0',
+      type: 'user-clips-collection',
+      userId: userId,
+      pageId: pageId || null,
+      itemCount: apiResponse.response.items.length
+    };
+    
+    // Upload metadata to S3
+    const uploadCommand = new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: s3Key,
+      Body: JSON.stringify(metadata, null, 2),
+      ContentType: 'application/json',
+      CacheControl: 'max-age=86400', // 1 day cache
+      Metadata: {
+        userId: userId,
+        pageId: pageId || 'first',
+        dataType: 'hiker-clips-collection',
+        storedAt: new Date().toISOString(),
+        itemCount: apiResponse.response.items.length.toString()
+      }
+    });
+    
+    await s3Client.send(uploadCommand);
+    
+    const s3Url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${s3Key}`;
+    console.log(`✅ Collection metadata stored for user ${userId}: ${s3Url}`);
+    
+    return s3Url;
+  } catch (error: any) {
+    console.error(`❌ Failed to store collection metadata for user ${userId}:`, error.message);
+    return null;
+  }
+}
+
+// Store individual reel metadata in S3
+async function storeReelMetadata(reelData: Reel, username: string): Promise<string | null> {
+  try {
+    const code = reelData.media.code;
+    console.log(`📄 Storing reel metadata for ${code} by ${username}`);
+    
+    // Generate S3 key for individual reel metadata
+    const s3Key = `instagram/acquisition/${username}/reels/${code}/metadata.json`;
+    
+    // Prepare metadata with timestamp
+    const metadata = {
+      ...reelData,
+      storedAt: new Date().toISOString(),
+      source: 'hiker-api',
+      version: '1.0',
+      type: 'individual-reel',
+      username: username
+    };
+    
+    // Upload metadata to S3
+    const uploadCommand = new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: s3Key,
+      Body: JSON.stringify(metadata, null, 2),
+      ContentType: 'application/json',
+      CacheControl: 'max-age=86400', // 1 day cache
+      Metadata: {
+        code: code,
+        username: username,
+        dataType: 'hiker-reel-response',
+        storedAt: new Date().toISOString()
+      }
+    });
+    
+    await s3Client.send(uploadCommand);
+    
+    const s3Url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${s3Key}`;
+    console.log(`✅ Reel metadata stored for ${code}: ${s3Url}`);
+    
+    return s3Url;
+  } catch (error: any) {
+    console.error(`❌ Failed to store reel metadata for ${reelData.media.code}:`, error.message);
+    return null;
+  }
+}
+
+// Fetch a page of reels
+async function getUserClips(userId: string, pageId?: string): Promise<HikerApiResponse | undefined> {
+  try {
+    const params: Record<string,string> = { user_id: userId };
+    if (pageId) params.page_id = pageId;
+    const resp = await hikerApiClient.get<HikerApiResponse>('/v2/user/clips', { params });
+    return resp.data;
+  } catch (err) {
+    const is404 = await handleApiError(err as AxiosError, 'getUserClips');
+    if (is404) return { response: { items: [] } };
+    throw new Error('Hiker API Error: getUserClips failed');
+  }
+}
+
+// Thumbnail upload (buffered)
+async function uploadThumbnailToS3(url: string, code: string): Promise<string> {
+  const resp = await axios.get<ArrayBuffer>(url, { responseType: 'arraybuffer', timeout: 60_000 });
+  const key = `instagram/${code}/thumbnail.jpg`;
+  await s3Client.send(new PutObjectCommand({
+    Bucket: S3_BUCKET,
+    Key: key,
+    Body: new Uint8Array(resp.data),
+    ContentType: 'image/jpeg',
+  }));
+  return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+}
+
+// Helper to attempt upsert and return error if any
+async function tryUpsert(record: any, code: string): Promise<any> {
+  const columns = Object.keys(record);
+  const values = columns.map(key => record[key]);
+  const params = columns.map((_, i) => `$${i + 1}`);
+  const updates = columns
+    .filter(col => col !== 'media_id')
+    .map(col => `"${col}" = EXCLUDED."${col}"`)
+    .join(', ');
+
+  const sql = `INSERT INTO insta_content (${columns.map(c => `"${c}"`).join(', ')}) VALUES (${params.join(', ')}) ON CONFLICT ("media_id") DO UPDATE SET ${updates}`;
+
+  try {
+    await pool.query(sql, values);
+    return null;
+  } catch (err: any) {
+    return err;
+  }
+}
+
+// Save or upsert a reel with duration & download logic
+async function saveReel(reelData: Reel): Promise<void> {
+  const m = reelData.media;
+  if (!m) return;
+
+  const {
+    pk: media_id,
+    code,
+    caption,
+    like_count,
+    comment_count,
+    ig_play_count,
+    reshare_count = 0,
+    user,
+    coauthor_producers = [],
+    video_duration = 0,
+    video_versions = [],
+    image_versions2,
+    taken_at,
+  } = m;
+
+  const username = user?.username || '';
+  const user_id = user?.pk;
+  if (!user_id) {
+    console.error(`⚠️ No user_id for reel ${media_id}`);
+    return;
+  }
+
+  // Store full Hiker API reel response as metadata
+  if (username) {
+    await storeReelMetadata(reelData, username);
+  }
+
+  // Choose nearest quality
+  const best = video_versions.reduce((p, c) =>
+    Math.abs(c.width - VIDEO_QUALITY) < Math.abs(p.width - VIDEO_QUALITY) ? c : p,
+    video_versions[0]
+  );
+
+  // Thumbnail
+  let thumbnail_s3_url: string | null = null;
+  const thumb = image_versions2?.candidates?.[0]?.url;
+  if (thumb) {
+    try {
+      thumbnail_s3_url = await uploadThumbnailToS3(thumb, code);
+    } catch (e) {
+      console.error(`Thumbnail upload failed for ${code}:`, e);
+    }
+  }
+
+  // Profile lookup
+  const profRes = await pool.query('SELECT user_id FROM insta_profiles WHERE username = $1', [username]);
+  const protRes = await pool.query('SELECT * FROM insta_content WHERE is_monitored = true AND code = $1', [code]);
+
+  if (profRes.rowCount === 0) {
+    console.error(`⚠️ Profile not found for ${username}`);
+    return;
+  }
+
+  // Protected => mark watched only
+  if ((protRes?.rowCount || 0) > 0) {
+    const err = await tryUpsert({ media_id, code, is_watched: true }, code);
+    if (err) console.error(`Error marking protected ${code}:`, err);
+    return;
+  }
+
+  // Build record
+  const record: any = {
+    media_id,
+    code,
+    username,
+    user_id,
+    caption: caption?.text || '',
+    publish_date: new Date(taken_at * 1000).toISOString(),
+    like_count,
+    comment_count,
+    ig_play_count,
+    reshare_count,
+    coauthor_producers,
+    image_url: thumbnail_s3_url,
+    video_url: null as string | null,
+    duration: video_duration,
+    is_downloaded: false,
+    is_watched: true,
+  };
+
+  // Skip long videos
+  if (video_duration > MAX_VIDEO_DURATION) {
+    let err = await tryUpsert(record, code);
+    if (err?.code === '42703') {
+      const m = err.message.match(/column "(\w+)"/i);
+      if (m) {
+        delete record[m[1]];
+        err = await tryUpsert(record, code);
+      }
+    }
+    if (err) console.error(`Upsert skip-long error for ${code}:`, err);
+    else console.log(`⏭️ Skipped ${code} (${video_duration}s)`);
+    return;
+  }
+
+  // Download & upload video
+  try {
+    const resp = await axios.get<ArrayBuffer>(best.url, { responseType: 'arraybuffer', timeout: 60_000 });
+    const key = `instagram/${code}/video.mp4`;
+    await s3Client.send(new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: key,
+      Body: new Uint8Array(resp.data),
+      ContentType: 'video/mp4',
+    }));
+    record.video_url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+    record.is_downloaded = true;
+    console.log(`✅ Uploaded video for ${code}`);
+  } catch (e) {
+    console.error(`❌ Video upload failed for ${code}:`, e);
+  }
+
+  // Upsert final record
+  let err = await tryUpsert(record, code);
+  if (err?.code === '42703') {
+    const m = err.message.match(/column "(\w+)"/i);
+    if (m) {
+      console.warn(`⚠️ Column ${m[1]} missing, dropping it and retrying…`);
+      delete record[m[1]];
+      err = await tryUpsert(record, code);
+      if (!err) console.log(`🆕 Upserted ${code} (after dropping ${m[1]})`);
+    }
+  }
+  if (err) console.error(`❌ Upsert error for ${code}:`, err);
+  else console.log(`🆕 Saved ${code}`);
+}
+
+// Validate event shape
+async function validateEvent(event: any): Promise<{ username: string }> {
+  if (event.Records?.[0]?.body) {
+    const p = JSON.parse(event.Records[0].body);
+    if (!p.username) throw new Error('Username is required');
+    return { username: p.username };
+  }
+  if (event.body) {
+    const p = JSON.parse(event.body);
+    if (!p.username) throw new Error('Username is required');
+    return { username: p.username };
+  }
+  if (event.username) return { username: event.username };
+  throw new Error('Username is required');
+}
+
+// Get user_id + lastFetched
+async function getUserInfo(username: string): Promise<{ userId: string; lastFetched?: string }> {
+  const pr = await pool.query('SELECT user_id FROM insta_profiles WHERE username = $1', [username]);
+  const uf = await pool.query('SELECT last_fetched FROM oriane_users WHERE username = $1', [username]);
+  if (pr.rowCount === 0) {
+    await pool.query('UPDATE oriane_users SET is_deactivated = true WHERE username = $1', [username]);
+    throw new Error(`Profile not found for ${username}`);
+  }
+  return { userId: pr.rows[0].user_id, lastFetched: uf.rows[0]?.last_fetched };
+}
+
+// Cutoff calculation
+function calculateCutoffDate(lastFetched?: string): Date {
+  const today = new Date(); today.setHours(0,0,0,0);
+  const cutoff = new Date(); cutoff.setMonth(cutoff.getMonth() - MONTHS_AGO);
+  if (lastFetched) {
+    const lf = new Date(lastFetched); lf.setHours(0,0,0,0);
+    if (lf > cutoff) return lf;
+  }
+  return cutoff;
+}
+
+// Process a page of reels
+async function processReels(items: Reel[], cutoff: Date): Promise<number> {
+  const recent = items.filter(r => new Date(r.media.taken_at * 1000) >= cutoff);
+  console.log(`Found ${recent.length} reels since ${cutoff.toISOString()}`);
+  if (!recent.length) return 0;
+  const out = await Promise.allSettled(recent.map(r => limit(() => saveReel(r))));
+  return out.filter(x => x.status === 'fulfilled').length;
+}
+
+// Paging through all reels
+async function fetchAndProcessReels(userId: string, cutoff: Date): Promise<number> {
+  let next: string|undefined = undefined, total = 0;
+  while (true) {
+    let data: HikerApiResponse|undefined;
+    for (let i=0, d=200; i<RETRIES; i++, d*=2) {
+      try {
+        data = await getUserClips(userId, next);
+        await sleep(HIKER_REQUEST_DELAY_MS);
+        if (data?.response.items) break;
+      } catch {}
+      await sleep(d);
+    }
+    if (!data?.response.items) break;
+    total += await processReels(data.response.items, cutoff);
+    if (data.response.items.some(r => new Date(r.media.taken_at*1000) < cutoff)) break;
+    if (!data.next_page_id) break;
+    next = data.next_page_id;
+  }
+  return total;
+}
+
+// Update last_fetched
+async function updateUserLastFetched(username: string): Promise<void> {
+  try {
+    await pool.query('UPDATE oriane_users SET last_fetched = $1 WHERE username = $2', [new Date().toISOString(), username]);
+  } catch (error) {
+    console.error('Failed to update last_fetched:', error);
+  }
+}
+
+// Lambda handler
+export const handler = async (event: any): Promise<any> => {
+  try {
+    const { username } = await validateEvent(event);
+    const { userId, lastFetched } = await getUserInfo(username);
+
+    if (DEBUG_HIKER) {
+      const sample = await getUserClips(userId);
+      console.log('🛠️ Hiker API raw:', JSON.stringify(sample, null, 2));
+      return { statusCode: 200, body: JSON.stringify({ debug: 'schema logged' }) };
+    }
+
+    const today = new Date(); today.setHours(0,0,0,0);
+    if (lastFetched && new Date(lastFetched).setHours(0,0,0,0) === today.getTime()) {
+      return { statusCode: 200, body: JSON.stringify({ message: `Username ${username} already updated today`, count: 0 }) };
+    }
+
+    const cutoff = calculateCutoffDate(lastFetched);
+    const count = await fetchAndProcessReels(userId, cutoff);
+    await updateUserLastFetched(username);
+
+    return { statusCode: 200, body: JSON.stringify({ message: `Collected ${count} reels for ${username}`, count }) };
+  } catch (e) {
+    console.error('Handler error:', e);
+    return { statusCode: 500, body: JSON.stringify({ error: (e as Error).message }) };
+  }
+};
