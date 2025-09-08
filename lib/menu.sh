@@ -19,9 +19,6 @@ select_directory() {
         handle_error "No directories found in $base_path"
     fi
     
-    # Debug output
-    echo "DEBUG: Found ${#dirs[@]} directories: ${dirs[*]}" >&2
-    
     printf "\n%s\n" "$prompt"
     printf "Available options:\n"
     
