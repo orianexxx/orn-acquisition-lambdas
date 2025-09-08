@@ -1,17 +1,27 @@
-# Instagram Handles Lambda
+# 👤 Instagram Handles Lambda
+
+> **Profile data collection and management system for Instagram users**
 
 This AWS Lambda function processes Instagram profile handles by scraping profile information from the Hiker API and storing/updating it in the `insta_profiles` database table.
 
-## Overview
+---
+
+## 🌟 Overview
 
 The lambda receives an array of Instagram usernames and:
 
-1. Fetches profile data from the Hiker API for each username
-2. Creates or finds corresponding OrianeUser records
-3. Stores/updates profile information in the `insta_profiles` table
-4. Returns processing results including success/failure counts
+1. **Fetches profile data** from the Hiker API for each username
+2. **Creates or finds** corresponding OrianeUser records
+3. **Stores/updates** profile information in the `insta_profiles` table
+4. **Returns processing results** including success/failure counts
 
-## Input Format
+---
+
+## 📥 Input Format
+
+The Lambda accepts Instagram usernames in multiple formats:
+
+**Direct Invocation:**
 
 ```json
 {
@@ -19,7 +29,35 @@ The lambda receives an array of Instagram usernames and:
 }
 ```
 
-## Output Format
+**Single Username:**
+
+```json
+{
+  "usernames": ["oriane_xyz"]
+}
+```
+
+**API Gateway Event:**
+
+```json
+{
+  "body": "{\"usernames\": [\"username1\", \"username2\"]}"
+}
+```
+
+**SQS Event:**
+
+```json
+{
+  "Records": [
+    {
+      "body": "{\"usernames\": [\"username1\", \"username2\"]}"
+    }
+  ]
+}
+```
+
+## 📤 Response Format
 
 ```json
 {
@@ -48,7 +86,9 @@ The lambda receives an array of Instagram usernames and:
 }
 ```
 
-## Environment Variables
+---
+
+## 🔧 Environment Variables
 
 Required environment variables:
 
@@ -74,19 +114,23 @@ Optional environment variables:
 - `PROCESSING_CONCURRENCY` - Number of concurrent profile processing tasks (default: 3)
 - `ENVIRONMENT` - Environment name for OrianeUser records (default: 'production')
 
-## Features
+---
 
-- **Concurrent Processing**: Processes multiple profiles concurrently with configurable limits
-- **Retry Logic**: Automatically retries failed API calls with exponential backoff
-- **Rate Limiting**: Respects API rate limits with configurable delays
-- **Database Upserts**: Uses INSERT ... ON CONFLICT for efficient profile updates
-- **Profile Picture Storage**: Downloads and stores profile pictures to S3 instead of using temporary Instagram URLs
-- **Full Metadata Storage**: Stores complete Hiker API response as JSON for audit trail and data recovery
-- **Timestamp Tracking**: Tracks both creation and update timestamps for profiles
-- **Error Handling**: Comprehensive error handling with detailed result reporting
-- **User Management**: Automatically creates OrianeUser records for new usernames
+## ✨ Key Features
 
-## Database Schema
+- ✅ **Concurrent Processing**: Processes multiple profiles concurrently with configurable limits
+- ✅ **Retry Logic**: Automatically retries failed API calls with exponential backoff
+- ✅ **Rate Limiting**: Respects API rate limits with configurable delays
+- ✅ **Database Upserts**: Uses INSERT ... ON CONFLICT for efficient profile updates
+- ✅ **Profile Picture Storage**: Downloads and stores profile pictures to S3 instead of using temporary Instagram URLs
+- ✅ **Full Metadata Storage**: Stores complete Hiker API response as JSON for audit trail and data recovery
+- ✅ **Timestamp Tracking**: Tracks both creation and update timestamps for profiles
+- ✅ **Error Handling**: Comprehensive error handling with detailed result reporting
+- ✅ **User Management**: Automatically creates OrianeUser records for new usernames
+
+---
+
+## 🗃️ Database Schema
 
 The lambda works with two main tables:
 
@@ -107,18 +151,22 @@ Stores detailed Instagram profile information including:
 - Engagement metrics (average likes/comments)
 - Creation and update timestamps
 
-## Error Handling
+---
+
+## ⚠️ Error Handling
 
 The lambda handles various error scenarios:
 
-- **404 Not Found**: Profile doesn't exist on Instagram
-- **429 Rate Limit**: Temporary rate limiting from Hiker API
-- **Network Errors**: Connection timeouts and network issues
-- **Database Errors**: Connection and query failures
+- ❌ **404 Not Found**: Profile doesn't exist on Instagram
+- 🚦 **429 Rate Limit**: Temporary rate limiting from Hiker API
+- 🌐 **Network Errors**: Connection timeouts and network issues
+- 💾 **Database Errors**: Connection and query failures
 
 All errors are logged and reported in the response results.
 
-## Testing
+---
+
+## 🧪 Testing
 
 Run tests with:
 
@@ -136,11 +184,15 @@ The test suite includes:
 
 Note: The tests use Bun's built-in test runner for better performance and native TypeScript support.
 
-## Deployment
+---
+
+## 🚀 Deployment
 
 The lambda is containerized using the provided Dockerfile and can be deployed to AWS Lambda using standard container deployment processes.
 
-## Dependencies
+---
+
+## 📦 Dependencies
 
 - `axios` - HTTP client for API calls and image downloads
 - `pg` - PostgreSQL database client
@@ -149,7 +201,9 @@ The lambda is containerized using the provided Dockerfile and can be deployed to
 - `@aws-sdk/client-s3` - AWS S3 client for profile picture storage
 - `@aws-sdk/lib-storage` - AWS S3 upload utilities
 
-## Performance Considerations
+---
+
+## ⚡ Performance Considerations
 
 - Uses connection pooling for database operations
 - Configurable concurrency limits to prevent overwhelming external APIs

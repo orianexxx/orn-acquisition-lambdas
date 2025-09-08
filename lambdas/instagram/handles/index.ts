@@ -12,8 +12,8 @@ const RETRIES                = Number(process.env.RETRIES                || 3);
 const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true';
 const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 3);
-const S3_BUCKET              = process.env.AWS_S3_BUCKET                || 'oriane-handles';
-const S3_REGION              = process.env.AWS_S3_REGION                || 'us-east-1';
+const S3_BUCKET              = process.env.AWS_S3_BUCKET                 || 'oriane-handles';
+const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-east-1';
 
 const limit = pLimit(PROCESSING_CONCURRENCY);
 
@@ -89,6 +89,7 @@ interface InstaProfile {
   followersCount?: number;
   followingCount?: number;
   mediaCount?: number;
+  postsCount?: number;
   isVerified?: boolean;
   isPrivate?: boolean;
   profilePic?: string;
@@ -335,6 +336,7 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
       followers_count: externalUserProfile.follower_count || 0,
       following_count: externalUserProfile.following_count || 0,
       media_count: externalUserProfile.media_count || 0,
+      posts_count: externalUserProfile.media_count || 0,
       is_verified: externalUserProfile.is_verified || false,
       is_private: externalUserProfile.is_private || false,
       profile_pic: s3ProfilePicUrl || null,
@@ -350,15 +352,14 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
       last_updated: new Date()
     };
     
-    // Use INSERT ... ON CONFLICT for upsert functionality
     await client.query(`
       INSERT INTO insta_profiles (
         user_id, username, full_name, biography, followers_count, following_count, 
-        media_count, is_verified, is_private, profile_pic, public_email, external_url,
+        media_count, posts_count, is_verified, is_private, profile_pic, public_email, external_url,
         oriane_user_id, platform, account_type, is_business_account, category,
         average_likes, average_comments, last_updated, created_at, updated_at
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, NOW(), NOW()
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, NOW(), NOW()
       )
       ON CONFLICT (user_id) DO UPDATE SET
         username = EXCLUDED.username,
@@ -367,6 +368,7 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
         followers_count = EXCLUDED.followers_count,
         following_count = EXCLUDED.following_count,
         media_count = EXCLUDED.media_count,
+        posts_count = EXCLUDED.posts_count,
         is_verified = EXCLUDED.is_verified,
         is_private = EXCLUDED.is_private,
         profile_pic = EXCLUDED.profile_pic,
@@ -387,6 +389,7 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
       profilePayload.followers_count,
       profilePayload.following_count,
       profilePayload.media_count,
+      profilePayload.posts_count,
       profilePayload.is_verified,
       profilePayload.is_private,
       profilePayload.profile_pic,
