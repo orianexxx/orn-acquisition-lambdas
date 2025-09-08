@@ -1,5 +1,4 @@
 import axios, { AxiosError } from 'axios';
-import pLimit from 'p-limit';
 import { Pool } from 'pg';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import dotenv from 'dotenv';
@@ -15,10 +14,12 @@ const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-
 const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
 const MAX_VIDEO_DURATION     = Number(process.env.MAX_VIDEO_DURATION     || 300);  // seconds
 const VIDEO_QUALITY          = Number(process.env.VIDEO_QUALITY          || 720);  // px width
-const DOWNLOAD_CONCURRENCY   = Number(process.env.DOWNLOAD_CONCURRENCY   || 2);
+const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 2);
+const MAX_COMMENTS_PER_VIDEO = Number(process.env.MAX_COMMENTS_PER_VIDEO || 1000);
+const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 50);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true';
 
-const limit                  = pLimit(DOWNLOAD_CONCURRENCY);
+// Using chunk-based concurrency control with PROCESSING_CONCURRENCY limit
 
 // Database pool (Aurora Postgres)
 const pool = new Pool({
@@ -113,6 +114,120 @@ async function handleApiError(error: AxiosError, op: string): Promise<boolean> {
   return false;
 }
 
+// Fetch all comments for a reel with pagination
+async function fetchAllComments(code: string, mediaId?: string): Promise<any[]> {
+  let allComments: any[] = [];
+  let cursor = null;
+  let page = 1;
+  
+  console.log(`📄 Starting comment pagination for ${code}`);
+  
+  while (allComments.length < MAX_COMMENTS_PER_VIDEO) {
+    try {
+      // Add delay to respect API limits
+      if (page > 1) await sleep(HIKER_REQUEST_DELAY_MS);
+      
+      console.log(`📄 Fetching comments page ${page} for ${code}`);
+      
+      // Try different comment endpoints  
+      const commentData = await tryCommentEndpoints(code, cursor, mediaId);
+      
+      if (!commentData || !commentData.comments || commentData.comments.length === 0) {
+        console.log(`📄 No more comments found for ${code} at page ${page}`);
+        break;
+      }
+      
+      allComments.push(...commentData.comments);
+      console.log(`📄 Collected ${commentData.comments.length} comments (total: ${allComments.length})`);
+      
+      // Check if we have a cursor for next page
+      cursor = commentData.next_cursor || commentData.nextCursor || commentData.page_id;
+      
+      if (!cursor) {
+        console.log(`📄 No pagination cursor found, ending pagination for ${code}`);
+        break;
+      }
+      
+      page++;
+      
+      // Safety check to prevent infinite loops
+      if (page > 100) {
+        console.log(`📄 Reached maximum page limit (100) for ${code}`);
+        break;
+      }
+      
+    } catch (error: any) {
+      console.error(`❌ Error fetching comments page ${page} for ${code}:`, error.message);
+      break;
+    }
+  }
+  
+  console.log(`📄 Comment pagination completed for ${code}: ${allComments.length} total comments`);
+  return allComments;
+}
+
+// Try different comment API endpoints
+async function tryCommentEndpoints(code: string, cursor?: string, mediaId?: string): Promise<any> {
+  // Try multiple endpoint and parameter combinations
+  const endpointConfigs = [
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        media_id: mediaId || code,
+        ...(cursor && { cursor }),
+        count: COMMENTS_PER_PAGE
+      })
+    },
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        code: code,
+        ...(cursor && { page_id: cursor }),
+        count: COMMENTS_PER_PAGE
+      })
+    },
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        shortcode: code,
+        ...(cursor && { cursor }),
+        limit: COMMENTS_PER_PAGE
+      })
+    }
+  ];
+  
+  for (const config of endpointConfigs) {
+    try {
+      const params = config.params(code, cursor);
+      
+      console.log(`🔍 Trying comment endpoint: ${config.endpoint} with params:`, JSON.stringify(params));
+      const response = await hikerApiClient.get(config.endpoint, { params });
+      
+      if (response.data && (response.data.comments || response.data.data || response.data.items)) {
+        console.log(`✅ Comments endpoint working: ${config.endpoint} with params:`, JSON.stringify(params));
+        return {
+          comments: response.data.comments || response.data.data || response.data.items,
+          next_cursor: response.data.next_cursor || response.data.nextCursor || response.data.page_id,
+          has_more: response.data.has_more || response.data.hasMore
+        };
+      }
+      
+    } catch (error: any) {
+      const is404 = await handleApiError(error as AxiosError, `tryCommentEndpoint(${config.endpoint})`);
+      if (!is404) {
+        console.error(`❌ Comment endpoint ${config.endpoint} failed:`, error.message);
+        if (error.response?.status === 422) {
+          console.error(`422 Error details:`, error.response?.data);
+        }
+      }
+      continue;
+    }
+  }
+  
+  console.log(`⚠️ No working comment endpoints found for ${code}`);
+  return null;
+}
+
 // Store full Hiker API collection response as metadata in S3
 async function storeCollectionMetadata(apiResponse: HikerApiResponse, userId: string, pageId?: string): Promise<string | null> {
   try {
@@ -163,32 +278,53 @@ async function storeCollectionMetadata(apiResponse: HikerApiResponse, userId: st
   }
 }
 
-// Store reel comments separately in S3
+// Store reel comments separately in S3 with pagination support
 async function storeReelComments(reelData: Reel, username: string): Promise<string | null> {
   try {
     const code = reelData.media.code;
-    const comments = reelData.media.comments;
+    console.log(`📄 Starting comment collection for ${code} by ${username}`);
     
-    if (!comments || comments.length === 0) {
+    // First, try to get comments from the reel response (initial batch)
+    let initialComments = reelData.media.comments || [];
+    
+    // Then fetch all comments using pagination
+    let allComments: any[] = [];
+    
+    try {
+      allComments = await fetchAllComments(code, reelData.media.pk);
+    } catch (paginationError: any) {
+      console.log(`⚠️ Pagination failed for ${code}, falling back to initial comments:`, paginationError.message);
+      allComments = initialComments;
+    }
+    
+    // If pagination returned fewer comments than initial batch, use initial batch
+    if (allComments.length < initialComments.length) {
+      console.log(`📄 Using initial comments (${initialComments.length}) as pagination returned fewer (${allComments.length})`);
+      allComments = initialComments;
+    }
+    
+    if (!allComments || allComments.length === 0) {
       console.log(`📄 No comments to store for ${code}`);
       return null;
     }
     
-    console.log(`📄 Storing ${comments.length} comments for ${code} by ${username}`);
+    console.log(`📄 Storing ${allComments.length} comments for ${code} by ${username} (${allComments.length > initialComments.length ? 'with pagination' : 'initial batch'})`);
     
     // Generate S3 key for comments
-    const s3Key = `instagram/acquisition/${username}/reels/${code}/comments.json`;
+    const s3Key = `instagram/${code}/comments.json`;
     
     // Prepare comments data with metadata
     const commentsData = {
-      comments: comments,
+      comments: allComments,
       storedAt: new Date().toISOString(),
       source: 'hiker-api',
-      version: '1.0',
+      version: '2.0', // Updated version for pagination support
       type: 'reel-comments',
       code: code,
       username: username,
-      commentCount: comments.length
+      commentCount: allComments.length,
+      paginationUsed: allComments.length > initialComments.length,
+      initialCommentCount: initialComments.length
     };
     
     // Upload comments to S3
@@ -202,7 +338,7 @@ async function storeReelComments(reelData: Reel, username: string): Promise<stri
         code: code,
         username: username,
         dataType: 'hiker-reel-comments',
-        commentCount: comments.length.toString(),
+        commentCount: allComments.length.toString(),
         storedAt: new Date().toISOString()
       }
     });
@@ -226,7 +362,7 @@ async function storeReelMetadata(reelData: Reel, username: string): Promise<stri
     console.log(`📄 Storing reel metadata for ${code} by ${username}`);
     
     // Generate S3 key for individual reel metadata
-    const s3Key = `instagram/acquisition/${username}/reels/${code}/metadata.json`;
+    const s3Key = `instagram/${code}/metadata.json`;
     
     // Create a copy of reelData without comments
     const metadataWithoutComments = {
@@ -352,14 +488,44 @@ async function saveReel(reelData: Reel): Promise<void> {
     return;
   }
 
-  // Store full Hiker API reel response as metadata (excluding comments)
-  // and store comments separately
-  if (username) {
-    await Promise.all([
-      storeReelMetadata(reelData, username),
-      storeReelComments(reelData, username)
-    ]);
+  // Profile lookup - check main user and coauthors
+  let monitoredProfile: any = null;
+  let actualUsername = username;
+
+  // First try the main user
+  let profRes = await pool.query('SELECT user_id, username FROM insta_profiles WHERE username = $1', [username]);
+  
+  if (profRes.rowCount && profRes.rowCount > 0) {
+    monitoredProfile = profRes.rows[0];
+    actualUsername = profRes.rows[0].username;
+  } else if (coauthor_producers.length > 0) {
+    // If main user not found, check coauthors
+    console.log(`🔍 Main user ${username} not monitored, checking coauthors: ${coauthor_producers.map(c => c.username).join(', ')}`);
+    
+    for (const coauthor of coauthor_producers) {
+      profRes = await pool.query('SELECT user_id, username FROM insta_profiles WHERE username = $1', [coauthor.username]);
+      if (profRes.rowCount && profRes.rowCount > 0) {
+        monitoredProfile = profRes.rows[0];
+        actualUsername = profRes.rows[0].username;
+        console.log(`✅ Found monitored coauthor: ${actualUsername} for reel ${code}`);
+        break;
+      }
+    }
   }
+
+  if (!monitoredProfile) {
+    console.error(`⚠️ No monitored profiles found for reel ${code} (main: ${username}, coauthors: ${coauthor_producers.map(c => c.username).join(', ')})`);
+    return;
+  }
+
+  const protRes = await pool.query('SELECT * FROM insta_content WHERE is_monitored = true AND code = $1', [code]);
+
+  // Store full Hiker API reel response as metadata (excluding comments)
+  // and store comments separately using the monitored username
+  await Promise.all([
+    storeReelMetadata(reelData, actualUsername),
+    storeReelComments(reelData, actualUsername)
+  ]);
 
   // Choose nearest quality
   const best = video_versions.reduce((p, c) =>
@@ -378,15 +544,6 @@ async function saveReel(reelData: Reel): Promise<void> {
     }
   }
 
-  // Profile lookup
-  const profRes = await pool.query('SELECT user_id FROM insta_profiles WHERE username = $1', [username]);
-  const protRes = await pool.query('SELECT * FROM insta_content WHERE is_monitored = true AND code = $1', [code]);
-
-  if (profRes.rowCount === 0) {
-    console.error(`⚠️ Profile not found for ${username}`);
-    return;
-  }
-
   // Protected => mark watched only
   if ((protRes?.rowCount || 0) > 0) {
     const err = await tryUpsert({ media_id, code, is_watched: true }, code);
@@ -394,12 +551,12 @@ async function saveReel(reelData: Reel): Promise<void> {
     return;
   }
 
-  // Build record
+  // Build record using monitored username
   const record: any = {
     media_id,
     code,
-    username,
-    user_id,
+    username: actualUsername, // Use the monitored username instead of original
+    user_id: monitoredProfile.user_id, // Use the monitored user_id  
     caption: caption?.text || '',
     publish_date: new Date(taken_at * 1000).toISOString(),
     like_count,
@@ -509,8 +666,14 @@ async function processReels(items: Reel[], cutoff: Date): Promise<number> {
   const recent = items.filter(r => new Date(r.media.taken_at * 1000) >= cutoff);
   console.log(`Found ${recent.length} reels since ${cutoff.toISOString()}`);
   if (!recent.length) return 0;
-  const out = await Promise.allSettled(recent.map(r => limit(() => saveReel(r))));
-  return out.filter(x => x.status === 'fulfilled').length;
+  // Process reels in chunks to respect concurrency limits
+  let successful = 0;
+  for (let i = 0; i < recent.length; i += PROCESSING_CONCURRENCY) {
+    const chunk = recent.slice(i, i + PROCESSING_CONCURRENCY);
+    const chunkResults = await Promise.allSettled(chunk.map(r => saveReel(r)));
+    successful += chunkResults.filter(x => x.status === 'fulfilled').length;
+  }
+  return successful;
 }
 
 // Paging through all reels
