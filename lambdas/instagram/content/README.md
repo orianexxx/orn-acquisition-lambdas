@@ -1,8 +1,12 @@
-# Instagram Content Metadata Updater Lambda
+# 📹 Instagram Content Metadata Updater Lambda
+
+> **Smart metadata refresh system for individual Instagram videos**
 
 AWS Lambda function to update Instagram content metadata by video codes.
 
-## Overview
+---
+
+## 🌟 Overview
 
 This Lambda function receives Instagram video codes (shortcodes) and:
 
@@ -11,14 +15,18 @@ This Lambda function receives Instagram video codes (shortcodes) and:
 3. **Updates existing records** with the latest metrics
 4. **Creates new records** for videos not yet in the database
 
-## Key Differences from Acquisition Lambda
+---
 
-- **Input**: Receives video codes instead of usernames
-- **Processing**: Updates individual videos rather than bulk profile acquisition
-- **Scope**: Focused on metadata refresh rather than content discovery
-- **API Usage**: Uses `/v2/media/info` endpoint instead of `/v2/user/clips`
+## 🔄 Key Differences from Acquisition Lambda
 
-## Features
+- 🎯 **Input**: Receives video codes instead of usernames
+- ⚡ **Processing**: Updates individual videos rather than bulk profile acquisition
+- 🔍 **Scope**: Focused on metadata refresh rather than content discovery
+- 🌐 **API Usage**: Uses `/v2/media/info` endpoint instead of `/v2/user/clips`
+
+---
+
+## ✨ Key Features
 
 - ✅ **Individual Video Processing**: Handle single codes or arrays of codes
 - ✅ **Metadata Updates**: Fresh likes, views, comments, and engagement metrics
@@ -28,9 +36,11 @@ This Lambda function receives Instagram video codes (shortcodes) and:
 - ✅ **S3 Integration**: Thumbnail upload and storage
 - ✅ **Database Integration**: PostgreSQL with connection pooling
 
-## Usage
+---
 
-### Input Format
+## 🚀 Usage
+
+### 📥 Input Format
 
 The Lambda accepts video codes in multiple formats:
 
@@ -62,7 +72,7 @@ The Lambda accepts video codes in multiple formats:
 }
 ```
 
-### Response Format
+### 📤 Response Format
 
 ```json
 {
@@ -73,9 +83,11 @@ The Lambda accepts video codes in multiple formats:
 }
 ```
 
-## Environment Variables
+---
 
-### Required
+## 🔧 Environment Variables
+
+### 🔴 Required
 
 ```bash
 # Database Configuration
@@ -90,7 +102,7 @@ HIKER_API_KEY=                 # Hiker API authentication key
 HIKER_API_URL=https://api.hikerapi.com  # Hiker API endpoint
 ```
 
-### Optional
+### 🟡 Optional
 
 ```bash
 # Performance Tuning
@@ -106,7 +118,9 @@ AWS_S3_REGION=us-east-1        # AWS region (default: us-east-1)
 DEBUG_HIKER=false              # API response inspection mode (default: false)
 ```
 
-## Database Schema
+---
+
+## 🗃️ Database Schema
 
 ### insta_content Table
 
@@ -130,7 +144,9 @@ The Lambda updates/creates records with these fields:
 - `is_watched`: Watch status flag (preserved)
 - `updated_at`: Last metadata update timestamp
 
-## API Endpoints Used
+---
+
+## 🌐 API Endpoints Used
 
 ### Hiker API - Endpoint Discovery
 
@@ -175,15 +191,17 @@ The Lambda automatically discovers the correct Hiker API endpoint by trying thes
 **Manual Override:**
 Once you know the working endpoint, you can optimize performance by hardcoding it in the `getVideoMetadata()` function.
 
-## Deployment
+---
 
-### Docker Build
+## 🚀 Deployment
+
+### 🐳 Docker Build
 
 ```bash
 docker build -t instagram-content-updater .
 ```
 
-### Local Testing
+### 🧪 Local Testing
 
 ```bash
 npm install
@@ -191,7 +209,7 @@ npm run build
 npm start
 ```
 
-### AWS Lambda Deploy
+### ☁️ AWS Lambda Deploy
 
 1. Build Docker image
 2. Push to AWS ECR
@@ -199,15 +217,19 @@ npm start
 4. Configure environment variables
 5. Set up triggers (API Gateway, SQS, EventBridge)
 
-## Error Handling
+---
 
-- **404 Responses**: Video not found (logged, continues processing)
-- **API Rate Limits**: Automatic delays and retry logic
-- **Database Errors**: Column mismatch handling with fallback
-- **Network Issues**: Timeout and retry mechanisms
-- **Invalid Input**: Validation with descriptive error messages
+## ⚠️ Error Handling
 
-## Monitoring
+- ❌ **404 Responses**: Video not found (logged, continues processing)
+- 🚦 **API Rate Limits**: Automatic delays and retry logic
+- 💾 **Database Errors**: Column mismatch handling with fallback
+- 🌐 **Network Issues**: Timeout and retry mechanisms
+- ⚠️ **Invalid Input**: Validation with descriptive error messages
+
+---
+
+## 📊 Monitoring
 
 Key metrics to monitor:
 
@@ -218,7 +240,9 @@ Key metrics to monitor:
 - **Memory Usage**: Lambda memory consumption
 - **Duration**: Function execution time
 
-## Performance Considerations
+---
+
+## ⚡ Performance Considerations
 
 - **Concurrency**: Configured via `PROCESSING_CONCURRENCY` (default: 3)
 - **API Delays**: Respects rate limits with `HIKER_REQUEST_DELAY_MS`
@@ -226,14 +250,18 @@ Key metrics to monitor:
 - **Memory Optimization**: Stream-based thumbnail processing
 - **Error Recovery**: Continues processing despite individual failures
 
-## Security
+---
+
+## 🔒 Security
 
 - Environment variables for sensitive data
 - AWS IAM roles for service permissions
 - SSL/TLS for database connections
 - Secure S3 bucket access patterns
 
-## Testing
+---
+
+## 🧪 Testing
 
 Create a test event:
 
