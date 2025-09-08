@@ -1,5 +1,4 @@
 import axios, { AxiosError } from 'axios';
-import pLimit from 'p-limit';
 import { Pool } from 'pg';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import dotenv from 'dotenv';
@@ -15,7 +14,7 @@ const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 3);
 const S3_BUCKET              = process.env.AWS_S3_BUCKET                 || 'oriane-handles';
 const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-east-1';
 
-const limit = pLimit(PROCESSING_CONCURRENCY);
+// Using chunk-based concurrency control with PROCESSING_CONCURRENCY limit
 
 // Database pool (Aurora Postgres)
 const pool = new Pool({
@@ -200,11 +199,10 @@ async function findOrCreateOrianeUser(username: string): Promise<number | null> 
         account_status, 
         environment, 
         next_check_at, 
-        created_at,
-        updated_at
+        created_at
       ) VALUES (
         $1, 43200, 'medium', true, false, false, false, 'Pending', 
-        $2, NOW(), NOW(), NOW()
+        $2, NOW(), NOW()
       ) RETURNING id
     `, [username, process.env.ENVIRONMENT || 'production']);
     
@@ -468,12 +466,48 @@ async function processProfile(username: string): Promise<ProfileProcessingResult
   }
 }
 
+// Parse event from different sources (API Gateway, SQS, direct)
+function parseEvent(event: any): { usernames: string[] } | null {
+  try {
+    // Direct event with usernames array
+    if (event.usernames && Array.isArray(event.usernames)) {
+      return { usernames: event.usernames };
+    }
+    
+    // API Gateway event - parse body
+    if (event.body) {
+      const parsed = JSON.parse(event.body);
+      if (parsed.usernames && Array.isArray(parsed.usernames)) {
+        return { usernames: parsed.usernames };
+      }
+    }
+    
+    // SQS event - parse from Records
+    if (event.Records && event.Records.length > 0) {
+      const parsed = JSON.parse(event.Records[0].body);
+      if (parsed.usernames && Array.isArray(parsed.usernames)) {
+        return { usernames: parsed.usernames };
+      }
+    }
+    
+    return null;
+  } catch (error) {
+    console.error('Error parsing event:', error);
+    return null;
+  }
+}
+
 // Main Lambda handler
-export const handler = async (event: LambdaEvent): Promise<any> => {
+export const handler = async (event: any): Promise<any> => {
   console.log('Instagram Handles Lambda started');
-  console.log(`Processing ${event?.usernames?.length || 0} usernames`);
   
-  if (!event?.usernames || !Array.isArray(event?.usernames) || event?.usernames.length === 0) {
+  // Parse usernames from different event types
+  const parsedEvent = parseEvent(event);
+  const usernames = parsedEvent?.usernames || [];
+  
+  console.log(`Processing ${usernames.length} usernames`);
+  
+  if (!usernames || !Array.isArray(usernames) || usernames.length === 0) {
     return {
       statusCode: 400,
       body: JSON.stringify({
@@ -486,12 +520,18 @@ export const handler = async (event: LambdaEvent): Promise<any> => {
   const results: ProfileProcessingResult[] = [];
   
   try {
-    // Process profiles with concurrency limit
-    const tasks = event?.usernames?.map(username => 
-      limit(() => processProfile(username))
-    ) || [];
+    // Process profiles with concurrency control
+    const allUsernames = usernames;
+    const profileResults: ProfileProcessingResult[] = [];
     
-    const profileResults = await Promise.all(tasks);
+    // Process usernames in chunks to respect concurrency limits
+    for (let i = 0; i < allUsernames.length; i += PROCESSING_CONCURRENCY) {
+      const chunk = allUsernames.slice(i, i + PROCESSING_CONCURRENCY);
+      const chunkResults = await Promise.all(
+        chunk.map(username => processProfile(username))
+      );
+      profileResults.push(...chunkResults);
+    }
     results.push(...profileResults);
     
     const successCount = results.filter(r => r.success).length;
@@ -507,7 +547,7 @@ export const handler = async (event: LambdaEvent): Promise<any> => {
       body: JSON.stringify({
         message: 'Profile processing completed',
         summary: {
-          total: event?.usernames?.length || 0,
+          total: usernames.length,
           successful: successCount,
           failed: failureCount,
           processingTimeMs: processingTime

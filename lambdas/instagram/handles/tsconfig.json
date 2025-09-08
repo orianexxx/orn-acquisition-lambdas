@@ -1,13 +1,16 @@
 {
   "compilerOptions": {
-    "outDir": ".",
+    "outDir": "./dist",
     "target": "es2020",
     "module": "commonjs",
     "moduleResolution": "node",
     "esModuleInterop": true,
     "strict": true,
-    "skipLibCheck": true
+    "skipLibCheck": true,
+    "types": ["jest", "node"],
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true
   },
-  "include": ["./index.ts"],
+  "include": ["./index.ts", "./test.spec.ts", "./**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

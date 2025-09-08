@@ -2,7 +2,7 @@
 
 > **Profile data collection and management system for Instagram users**
 
-This AWS Lambda function processes Instagram profile handles by scraping profile information from the Hiker API and storing/updating it in the `insta_profiles` database table.
+This AWS Lambda function processes Instagram profile handles by fetching profile information from the Hiker API and storing/updating it in the `insta_profiles` database table with comprehensive metadata storage.
 
 ---
 
@@ -10,10 +10,12 @@ This AWS Lambda function processes Instagram profile handles by scraping profile
 
 The lambda receives an array of Instagram usernames and:
 
-1. **Fetches profile data** from the Hiker API for each username
-2. **Creates or finds** corresponding OrianeUser records
-3. **Stores/updates** profile information in the `insta_profiles` table
-4. **Returns processing results** including success/failure counts
+1. **Fetches profile data** from the Hiker API for each username with retry logic
+2. **Creates or finds** corresponding OrianeUser records in the database
+3. **Stores complete metadata** from Hiker API responses in S3 as JSON files
+4. **Downloads and uploads profile pictures** to S3 for permanent storage
+5. **Stores/updates** structured profile information in the `insta_profiles` table
+6. **Returns processing results** including success/failure counts and timing metrics
 
 ---
 
@@ -118,15 +120,32 @@ Optional environment variables:
 
 ## ✨ Key Features
 
-- ✅ **Concurrent Processing**: Processes multiple profiles concurrently with configurable limits
-- ✅ **Retry Logic**: Automatically retries failed API calls with exponential backoff
-- ✅ **Rate Limiting**: Respects API rate limits with configurable delays
+- ✅ **Concurrent Processing**: Processes multiple profiles concurrently with configurable limits (default: 3)
+- ✅ **Retry Logic**: Automatically retries failed API calls with exponential backoff (default: 3 attempts)
+- ✅ **Rate Limiting**: Respects API rate limits with configurable delays (default: 300ms between requests)
 - ✅ **Database Upserts**: Uses INSERT ... ON CONFLICT for efficient profile updates
-- ✅ **Profile Picture Storage**: Downloads and stores profile pictures to S3 instead of using temporary Instagram URLs
-- ✅ **Full Metadata Storage**: Stores complete Hiker API response as JSON for audit trail and data recovery
+- ✅ **Profile Picture Storage**: Downloads and stores profile pictures to S3 with 1-year cache headers
+- ✅ **Full Metadata Storage**: Stores complete Hiker API response as JSON in S3 for audit trail and data recovery
 - ✅ **Timestamp Tracking**: Tracks both creation and update timestamps for profiles
-- ✅ **Error Handling**: Comprehensive error handling with detailed result reporting
-- ✅ **User Management**: Automatically creates OrianeUser records for new usernames
+- ✅ **Error Handling**: Comprehensive error handling with detailed result reporting for 404, 429, and network errors
+- ✅ **User Management**: Automatically creates OrianeUser records for new usernames with default settings
+- ✅ **Multi-Source Events**: Handles direct invocation, API Gateway, and SQS event formats
+- ✅ **Connection Pooling**: Uses PostgreSQL connection pooling for efficient database operations
+
+---
+
+## 🔄 Processing Workflow
+
+For each username, the lambda follows this sequence:
+
+1. **API Call**: Fetches profile data from Hiker API with retry logic
+2. **User Management**: Finds or creates OrianeUser record in database
+3. **Metadata Storage**: Saves complete Hiker API response to S3 as JSON
+4. **Image Processing**: Downloads profile picture and uploads to S3
+5. **Database Update**: Saves/updates structured profile data in `insta_profiles` table
+6. **Rate Limiting**: Adds delay before processing next username
+
+The lambda processes usernames in chunks to maintain concurrency while respecting rate limits.
 
 ---
 
@@ -136,7 +155,14 @@ The lambda works with two main tables:
 
 ### `oriane_users`
 
-Stores basic user information and tracking metadata.
+Stores basic user information and tracking metadata. When a new username is processed, the lambda automatically creates an OrianeUser record with:
+
+- Username from Instagram
+- Check frequency: 12 hours (43200 seconds)
+- Priority: medium
+- Creator flag: true
+- Account status: Pending
+- Environment: production (or from ENVIRONMENT env var)
 
 ### `insta_profiles`
 
@@ -144,12 +170,13 @@ Stores detailed Instagram profile information including:
 
 - Basic profile data (username, full_name, biography)
 - Follower/following counts and media counts
-- S3-hosted profile picture URLs (stored as `s3://oriane-handles/instagram/<username>/pfp.jpg`)
-- Complete Hiker API responses (stored as `s3://oriane-handles/instagram/<username>/metadata.json`)
+- S3-hosted profile picture URLs (stored as `https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/pfp.jpg`)
+- Complete Hiker API responses (stored as `https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/metadata.json`)
 - Verification status and privacy settings
 - Business account information and categories
 - Engagement metrics (average likes/comments)
 - Creation and update timestamps
+- Foreign key relationship to `oriane_users` table
 
 ---
 
@@ -157,12 +184,14 @@ Stores detailed Instagram profile information including:
 
 The lambda handles various error scenarios:
 
-- ❌ **404 Not Found**: Profile doesn't exist on Instagram
-- 🚦 **429 Rate Limit**: Temporary rate limiting from Hiker API
-- 🌐 **Network Errors**: Connection timeouts and network issues
-- 💾 **Database Errors**: Connection and query failures
+- ❌ **404 Not Found**: Profile doesn't exist on Instagram (logged as warning, continues processing)
+- 🚦 **429 Rate Limit**: Temporary rate limiting from Hiker API (waits 2x delay before retry)
+- 🌐 **Network Errors**: Connection timeouts and network issues (retries with exponential backoff)
+- 💾 **Database Errors**: Connection and query failures (logged and reported in results)
+- 🔄 **Retry Logic**: Up to 3 attempts with increasing delays for transient failures
+- 📊 **Partial Success**: Continues processing other usernames even if some fail
 
-All errors are logged and reported in the response results.
+All errors are logged and reported in the response results with specific error messages.
 
 ---
 
@@ -195,17 +224,18 @@ The lambda is containerized using the provided Dockerfile and can be deployed to
 ## 📦 Dependencies
 
 - `axios` - HTTP client for API calls and image downloads
-- `pg` - PostgreSQL database client
-- `p-limit` - Concurrency limiting
+- `pg` - PostgreSQL database client with connection pooling
 - `dotenv` - Environment variable management
-- `@aws-sdk/client-s3` - AWS S3 client for profile picture storage
-- `@aws-sdk/lib-storage` - AWS S3 upload utilities
+- `@aws-sdk/client-s3` - AWS S3 client for profile picture and metadata storage
 
 ---
 
 ## ⚡ Performance Considerations
 
-- Uses connection pooling for database operations
-- Configurable concurrency limits to prevent overwhelming external APIs
-- Efficient upsert operations to minimize database load
-- Request delays to respect API rate limits
+- **Connection Pooling**: Uses PostgreSQL connection pooling for efficient database operations
+- **Chunked Processing**: Processes usernames in configurable chunks to respect concurrency limits
+- **Rate Limiting**: Configurable delays between API requests to prevent overwhelming external APIs
+- **Efficient Upserts**: Uses INSERT ... ON CONFLICT for efficient profile updates
+- **S3 Caching**: Sets appropriate cache headers (1 day for metadata, 1 year for profile pictures)
+- **Parallel Processing**: Uses Promise.all() for concurrent processing within chunks
+- **Memory Management**: Properly releases database connections and handles timeouts
