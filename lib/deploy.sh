@@ -73,6 +73,14 @@ process_docker_image() {
         handle_error "Failed to load Docker image"
     fi
     
+    # Clean up tar file immediately after loading
+    info_message "Cleaning up temporary tar file..."
+    if ! rm -f "$tar_file"; then
+        info_message "Warning: Failed to remove tar file: $tar_file"
+    else
+        success_message "Temporary tar file removed"
+    fi
+    
     success_message "Docker image processed successfully"
 }
 

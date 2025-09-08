@@ -22,10 +22,19 @@ fi
 
 # Cleanup function
 cleanup() {
+    # Clean up any remaining tar files in current directory
+    local tar_files=(*.tar)
+    if [ -e "${tar_files[0]}" ]; then
+        echo -e "${YELLOW}Cleaning up remaining temporary tar files...${NC}"
+        rm -f *.tar
+        echo -e "${GREEN}Cleanup complete${NC}"
+    fi
+    
+    # Legacy cleanup for IMAGE_NAME variable (kept for compatibility)
     if [ -n "$IMAGE_NAME" ] && [ -f "${IMAGE_NAME}.tar" ]; then
         echo -e "${YELLOW}Cleaning up temporary files...${NC}"
         rm -f "${IMAGE_NAME}.tar"
-        echo -e "${GREEN}Cleanup complete${NC}"
+        echo -e "${GREEN}Legacy cleanup complete${NC}"
     fi
 }
 
