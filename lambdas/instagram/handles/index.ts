@@ -205,12 +205,13 @@ async function findOrCreateOrianeUser(username: string): Promise<number | null> 
         state_error, 
         account_status,
         error_message,
+        check_frequency,
         created_at,
         first_fetched,
         last_fetched,
         last_checked
       ) VALUES (
-        $1, $2, false, true, false, false, 'Pending', null, NOW(), NOW(), NULL, NOW()
+        $1, $2, false, true, false, false, 'Pending', null, 1, NOW(), NOW(), NULL, NOW()
       ) RETURNING id
     `, [username, process.env.ENVIRONMENT || 'production']);
     

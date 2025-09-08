@@ -1,17 +1,18 @@
 import { handler } from './index';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 describe('Instagram Handles Lambda', () => {
-  // Test Instagram accounts provided by user
-  const testUsernames = [
-    'peterpandev', 
-    'solana', 
-    'nft_now', 
-    'lauri_inmetaverse', 
-    'beenzer_app'
-  ];
+  // Test Instagram accounts from test.csv file
+  const testCsvPath = join(__dirname, 'test.csv');
+  const testCsvContent = readFileSync(testCsvPath, 'utf-8');
+  const testUsernames = testCsvContent
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.length > 0);
 
   test('Event validation - single username', async () => {
-    const event = { usernames: ['peterpandev'] };
+    const event = { usernames: [testUsernames[0]] };
     const result = await handler(event);
 
     expect(result.statusCode).toBe(200);
@@ -25,7 +26,7 @@ describe('Instagram Handles Lambda', () => {
   });
 
   test('Event validation - multiple usernames', async () => {
-    const event = { usernames: ['peterpandev', 'solana'] };
+    const event = { usernames: [testUsernames[0], testUsernames[1]] };
     const result = await handler(event);
 
     expect(result.statusCode).toBe(200);
@@ -56,7 +57,7 @@ describe('Instagram Handles Lambda', () => {
 
   test('Event validation - API Gateway event', async () => {
     const event = {
-      body: JSON.stringify({ usernames: ['nft_now'] }),
+      body: JSON.stringify({ usernames: [testUsernames[2]] }),
       headers: {},
       httpMethod: 'POST',
       isBase64Encoded: false,
@@ -84,7 +85,7 @@ describe('Instagram Handles Lambda', () => {
     const event = {
       Records: [
         {
-          body: JSON.stringify({ usernames: ['lauri_inmetaverse'] })
+          body: JSON.stringify({ usernames: [testUsernames[3]] })
         }
       ]
     };
@@ -139,7 +140,7 @@ describe('Instagram Handles Lambda', () => {
   });
 
   test('Profile processing result structure', async () => {
-    const event = { usernames: ['beenzer_app'] };
+    const event = { usernames: [testUsernames[4]] };
     const result = await handler(event);
 
     expect(result.statusCode).toBe(200);
@@ -170,7 +171,7 @@ describe('Instagram Handles Lambda', () => {
   });
 
   test('Concurrency handling - multiple usernames processed', async () => {
-    const event = { usernames: ['peterpandev', 'solana', 'nft_now'] };
+    const event = { usernames: [testUsernames[0], testUsernames[1], testUsernames[2]] };
     const startTime = Date.now();
     const result = await handler(event);
     const endTime = Date.now();
