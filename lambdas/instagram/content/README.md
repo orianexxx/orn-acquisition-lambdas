@@ -1,8 +1,8 @@
-# 📹 Instagram Content Metadata Updater Lambda
+# 📹 Instagram Content Acquisition Lambda
 
-> **Smart metadata refresh system for individual Instagram videos**
+> **Comprehensive Instagram video data acquisition and storage system**
 
-AWS Lambda function to update Instagram content metadata by video codes.
+AWS Lambda function that fetches complete Instagram video metadata and comments using video codes, storing data in both S3 and PostgreSQL.
 
 ---
 
@@ -10,31 +10,40 @@ AWS Lambda function to update Instagram content metadata by video codes.
 
 This Lambda function receives Instagram video codes (shortcodes) and:
 
-1. **Checks if the video exists** in the `insta_content` database table
-2. **Fetches fresh metadata** (likes, views, comments, etc.) from the Hiker API
-3. **Updates existing records** with the latest metrics
-4. **Creates new records** for videos not yet in the database
+1. **Fetches complete video metadata** from the Hiker API (likes, views, comments, user info, music, location, etc.)
+2. **Collects ALL comments** using advanced pagination (up to 1000 comments per video)
+3. **Stores raw data in S3** (metadata and comments as separate JSON files)
+4. **Updates/creates database records** in the `insta_content` table with structured data
+5. **Downloads and stores thumbnails** in S3
 
 ---
 
-## 🔄 Key Differences from Acquisition Lambda
+## 🔄 Key Features
 
-- 🎯 **Input**: Receives video codes instead of usernames
-- ⚡ **Processing**: Updates individual videos rather than bulk profile acquisition
-- 🔍 **Scope**: Focused on metadata refresh rather than content discovery
-- 🌐 **API Usage**: Uses `/v2/media/info` endpoint instead of `/v2/user/clips`
+- 🎯 **Complete Data Acquisition**: Fetches both metadata and all available comments
+- 📦 **Dual Storage**: Raw data in S3 + structured data in PostgreSQL
+- 🔄 **Smart Pagination**: Automatically discovers and uses working comment endpoints
+- ⚡ **Concurrent Processing**: Handles multiple video codes with configurable concurrency
+- 🛡️ **Error Resilience**: Continues processing despite individual failures
+- 🔍 **Endpoint Discovery**: Automatically finds working Hiker API endpoints
 
 ---
 
-## ✨ Key Features
+## 📊 Data Storage
 
-- ✅ **Individual Video Processing**: Handle single codes or arrays of codes
-- ✅ **Metadata Updates**: Fresh likes, views, comments, and engagement metrics
-- ✅ **Smart Upserts**: Updates existing records, creates new ones when needed
-- ✅ **Concurrency Control**: Configurable parallel processing limits
-- ✅ **Error Resilience**: Graceful handling of API failures and missing videos
-- ✅ **S3 Integration**: Thumbnail upload and storage
-- ✅ **Database Integration**: PostgreSQL with connection pooling
+### S3 Storage Structure
+
+```
+instagram/
+├── {code}/
+│   ├── metadata.json    # Complete Hiker API response (excluding comments)
+│   ├── comments.json    # All comments with pagination metadata
+│   └── thumbnail.jpg    # Video thumbnail image
+```
+
+### Database Schema
+
+The lambda updates/creates records in the `insta_content` table with comprehensive video data including engagement metrics, user info, media details, and processing flags.
 
 ---
 
@@ -108,7 +117,10 @@ HIKER_API_URL=https://api.hikerapi.com  # Hiker API endpoint
 # Performance Tuning
 HIKER_REQUEST_DELAY_MS=300     # Delay between API requests (default: 300)
 PROCESSING_CONCURRENCY=3       # Parallel processing limit (default: 3)
-RETRIES=3                      # API retry attempts (default: 3)
+
+# Comment Pagination
+MAX_COMMENTS_PER_VIDEO=1000    # Maximum comments to fetch per video (default: 1000)
+COMMENTS_PER_PAGE=50           # Comments per pagination request (default: 50)
 
 # AWS S3 Configuration
 AWS_S3_BUCKET=oriane-contents  # S3 bucket for thumbnails (default: oriane-contents)
@@ -146,50 +158,122 @@ The Lambda updates/creates records with these fields:
 
 ---
 
-## 🌐 API Endpoints Used
+---
 
-### Hiker API - Endpoint Discovery
+## 📄 Advanced Comment Pagination System
 
-The Lambda automatically discovers the correct Hiker API endpoint by trying these options in order:
+The lambda includes sophisticated comment pagination to capture complete comment datasets for viral videos.
 
-1. `GET /v2/media/info?code={code}` - REST convention with query parameter
-2. `GET /v2/media/info/{code}` - REST convention with path parameter
-3. `GET /v2/post/info?code={code}` - Alternative naming with query parameter
-4. `GET /v2/post/info/{code}` - Alternative naming with path parameter
-5. `GET /v2/media?code={code}` - Simple media endpoint with query parameter
-6. `GET /v2/media/{code}` - Simple media endpoint with path parameter
+### 🔄 How it Works
 
-**First Run Discovery:**
+1. **Initial Batch**: Starts with comments from main video metadata response
+2. **Endpoint Discovery**: Automatically tries 6+ different comment API endpoints
+3. **Parameter Testing**: Tests multiple parameter combinations for each endpoint
+4. **Complete Fetch**: Iterates through all comment pages up to configured limits
+5. **Fallback Strategy**: Falls back to initial batch if pagination fails
+6. **Smart Comparison**: Uses larger dataset between initial batch and paginated results
 
-- On the first video processed, the Lambda will test each endpoint until it finds the working one
-- Once found, it caches and continues using that endpoint for all subsequent videos in the same execution
-- Check the logs for `✅ Working endpoint found and cached: [endpoint]` to see which one works
-- This optimization reduces API discovery overhead for batch processing
+### 🛠️ Configuration
 
-**Expected Response Structure:**
+- `MAX_COMMENTS_PER_VIDEO`: Maximum comments to fetch (default: 1000)
+- `COMMENTS_PER_PAGE`: Comments per API request (default: 50)
+- Built-in safety limits prevent infinite loops (max 100 pages)
+
+### 📁 S3 Storage Structure
 
 ```json
 {
-  "response": {
-    "media": {
-      "pk": "12345678901234567",
-      "code": "ABC123def",
-      "taken_at": 1640995200,
-      "caption": { "text": "Video caption" },
-      "like_count": 1520,
-      "comment_count": 89,
-      "ig_play_count": 45670,
-      "reshare_count": 12,
-      "user": { "username": "creator", "pk": "987654321" },
-      "video_duration": 15.5,
-      "image_versions2": { "candidates": [{ "url": "thumbnail_url" }] }
-    }
-  }
+  "comments": [...],
+  "storedAt": "2025-01-XX...",
+  "source": "hiker-api",
+  "version": "2.0",
+  "type": "video-comments",
+  "code": "ABC123def",
+  "commentCount": 1247,
+  "paginationUsed": true,
+  "initialCommentCount": 50
 }
 ```
 
-**Manual Override:**
-Once you know the working endpoint, you can optimize performance by hardcoding it in the `getVideoMetadata()` function.
+### 🔍 Endpoint Discovery Process
+
+The lambda systematically tries these endpoints with various parameter combinations:
+
+1. `/v2/media/comments` - Primary endpoint
+2. `/v1/media/comments` - Version 1 fallback
+3. `/v2/media/{mediaId}/comments` - Path-based with media ID
+4. `/v1/media/{mediaId}/comments` - Path-based v1
+5. `/v2/media/by/code/{code}/comments` - Code-based endpoint
+6. `/api/v1/media/comments` - Alternative API structure
+
+**Parameter Testing:**
+
+- `media_id`, `pk`, `id`, `code` as identifiers
+- `count`, `limit` for pagination size
+- `cursor`, `next_cursor`, `page_id`, `max_id` for pagination
+
+---
+
+## 🌐 API Endpoints Used
+
+### Hiker API - Video Metadata Endpoints
+
+The Lambda uses these endpoints in order of preference:
+
+1. `GET /v2/media/info/by/code?code={code}` - Primary endpoint (returns 200 for found posts, 404 for unavailable)
+2. `GET /v2/media/by/code?code={code}` - Fallback endpoint (deprecated but still functional)
+
+**Endpoint Discovery:**
+
+- Tests each endpoint until it finds the working one
+- Caches the working endpoint for subsequent requests in the same execution
+- Check logs for `✅ Working endpoint found and cached: [endpoint]`
+
+### Hiker API - Comment Endpoints
+
+The Lambda automatically discovers working comment endpoints by trying:
+
+1. `GET /v2/media/comments` - Primary comment endpoint
+2. `GET /v1/media/comments` - Version 1 fallback
+3. `GET /v2/media/{mediaId}/comments` - Path-based endpoint
+4. `GET /v1/media/{mediaId}/comments` - Path-based v1
+5. `GET /v2/media/by/code/{code}/comments` - Code-based endpoint
+6. `GET /api/v1/media/comments` - Alternative API structure
+
+**Comment Pagination:**
+
+- Tries multiple parameter combinations for each endpoint
+- Supports various pagination cursors (`cursor`, `next_cursor`, `page_id`, `max_id`)
+- Handles different response structures (`comments`, `data`, `items`, `edges`)
+- Built-in safety limits prevent infinite loops (max 100 pages)
+
+**Expected Response Structures:**
+
+```json
+// Video Metadata Response
+{
+  "status": "ok",
+  "media_or_ad": {
+    "pk": "12345678901234567",
+    "code": "ABC123def",
+    "taken_at": 1640995200,
+    "caption": { "text": "Video caption" },
+    "like_count": 1520,
+    "comment_count": 89,
+    "ig_play_count": 45670,
+    "user": { "username": "creator", "pk": "987654321" },
+    "video_duration": 15.5,
+    "image_versions2": { "candidates": [{ "url": "thumbnail_url" }] }
+  }
+}
+
+// Comment Response
+{
+  "comments": [...],
+  "next_cursor": "cursor_string",
+  "has_more": true
+}
+```
 
 ---
 
@@ -245,10 +329,27 @@ Key metrics to monitor:
 ## ⚡ Performance Considerations
 
 - **Concurrency**: Configured via `PROCESSING_CONCURRENCY` (default: 3)
-- **API Delays**: Respects rate limits with `HIKER_REQUEST_DELAY_MS`
-- **Database Pooling**: Efficient connection management
-- **Memory Optimization**: Stream-based thumbnail processing
+- **API Delays**: Respects rate limits with `HIKER_REQUEST_DELAY_MS` (default: 300ms)
+- **Database Pooling**: Efficient PostgreSQL connection management
+- **Memory Optimization**: Stream-based thumbnail processing with 60s timeout
 - **Error Recovery**: Continues processing despite individual failures
+- **Comment Pagination**: Automatically fetches all comments up to `MAX_COMMENTS_PER_VIDEO` limit
+- **Fallback Strategy**: Falls back to initial comment batch if pagination fails
+- **Endpoint Caching**: Caches working API endpoints to reduce discovery overhead
+- **Parallel Storage**: Stores metadata and comments in S3 concurrently
+
+---
+
+## 📦 Dependencies
+
+- `axios` - HTTP client for Hiker API calls and thumbnail downloads
+- `pg` - PostgreSQL database client with connection pooling
+- `@aws-sdk/client-s3` - AWS S3 client for metadata, comments, and thumbnail storage
+- `dotenv` - Environment variable management
+
+### ⚠️ Important: CommonJS Compatibility
+
+This lambda uses simple Promise.allSettled for concurrency control to avoid ES module compatibility issues with AWS Lambda's CommonJS runtime.
 
 ---
 
@@ -276,8 +377,30 @@ Expected console output:
 ```
 📋 Processing 2 video code(s): ABC123def, XYZ789ghi
 🔄 Processing video ABC123def
+🔍 Trying endpoint: /v2/media/info/by/code
+✅ Working endpoint found and cached: /v2/media/info/by/code
+📄 Starting comment collection for ABC123def
+📄 Starting comment pagination for ABC123def
+🔍 Trying comment endpoint: /v2/media/comments with params: {media_id: "123456789", count: 50}
+✅ Comments endpoint working: /v2/media/comments - found 50 comments
+📄 Collected 50 comments (total: 50)
+📄 Comment pagination completed for ABC123def: 50 total comments
+📄 Storing 50 comments for ABC123def (initial batch)
+✅ Video comments stored for ABC123def: https://bucket.s3.region.amazonaws.com/instagram/ABC123def/comments.json
+📄 Storing video metadata for ABC123def
+✅ Video metadata stored for ABC123def: https://bucket.s3.region.amazonaws.com/instagram/ABC123def/metadata.json
 ✅ Updated record for ABC123def (likes: 1520, views: 45670)
 🔄 Processing video XYZ789ghi
+📄 Starting comment collection for XYZ789ghi
+📄 Starting comment pagination for XYZ789ghi
+🔍 Trying comment endpoint: /v2/media/comments with params: {media_id: "987654321", count: 50}
+✅ Comments endpoint working: /v2/media/comments - found 50 comments
+📄 Collected 50 comments (total: 50)
+📄 Comment pagination completed for XYZ789ghi: 50 total comments
+📄 Storing 50 comments for XYZ789ghi (initial batch)
+✅ Video comments stored for XYZ789ghi: https://bucket.s3.region.amazonaws.com/instagram/XYZ789ghi/comments.json
+📄 Storing video metadata for XYZ789ghi
+✅ Video metadata stored for XYZ789ghi: https://bucket.s3.region.amazonaws.com/instagram/XYZ789ghi/metadata.json
 ✅ Created record for XYZ789ghi (likes: 832, views: 12450)
 🎯 Completed processing: 2 successful, 0 failed
 ```
