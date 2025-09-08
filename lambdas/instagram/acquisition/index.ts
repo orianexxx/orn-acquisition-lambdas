@@ -8,16 +8,16 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 // Constants and configuration
-const MONTHS_AGO             = Number(process.env.LOOKBACK_MONTHS         || 3);
+const MONTHS_AGO             = Number(process.env.LOOKBACK_MONTHS        || 3);
 const RETRIES                = Number(process.env.RETRIES                || 3);
-const S3_BUCKET              = process.env.AWS_S3_BUCKET                || 'oriane-contents';
-const S3_REGION              = process.env.AWS_S3_REGION                || 'us-east-1';
+const S3_BUCKET              = process.env.AWS_S3_BUCKET                 || 'oriane-contents';
+const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-east-1';
 const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
+const MAX_VIDEO_DURATION     = Number(process.env.MAX_VIDEO_DURATION     || 300);  // seconds
+const VIDEO_QUALITY          = Number(process.env.VIDEO_QUALITY          || 720);  // px width
+const DOWNLOAD_CONCURRENCY   = Number(process.env.DOWNLOAD_CONCURRENCY   || 2);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true';
 
-const MAX_VIDEO_DURATION     = Number(process.env.MAX_VIDEO_DURATION       || 300);  // seconds
-const VIDEO_QUALITY          = Number(process.env.VIDEO_QUALITY            || 720);  // px width
-const DOWNLOAD_CONCURRENCY   = Number(process.env.DOWNLOAD_CONCURRENCY     || 2);
 const limit                  = pLimit(DOWNLOAD_CONCURRENCY);
 
 // Database pool (Aurora Postgres)
@@ -71,11 +71,33 @@ interface Reel {
     comment_count?: number;
     ig_play_count?: number;
     reshare_count?: number;
+    save_count?: number;
     user?: { username?: string; pk: string };
     coauthor_producers?: { username: string }[];
     video_duration?: number;
     video_versions?: { width: number; url: string }[];
     image_versions2?: { candidates?: { url: string }[] };
+    music_metadata?: {
+      music_id?: string;
+      music_canonical_id?: string;
+      artist_name?: string;
+      song_name?: string;
+      audio_cluster_id?: string;
+      preview_url?: string;
+    };
+    location?: {
+      pk?: string;
+      name?: string;
+      address?: string;
+      lat?: number;
+      lng?: number;
+    };
+    comments?: Array<{
+      pk?: string;
+      text?: string;
+      user?: { username?: string; pk?: string };
+      created_at?: number;
+    }>;
   };
 }
 
@@ -141,7 +163,63 @@ async function storeCollectionMetadata(apiResponse: HikerApiResponse, userId: st
   }
 }
 
-// Store individual reel metadata in S3
+// Store reel comments separately in S3
+async function storeReelComments(reelData: Reel, username: string): Promise<string | null> {
+  try {
+    const code = reelData.media.code;
+    const comments = reelData.media.comments;
+    
+    if (!comments || comments.length === 0) {
+      console.log(`📄 No comments to store for ${code}`);
+      return null;
+    }
+    
+    console.log(`📄 Storing ${comments.length} comments for ${code} by ${username}`);
+    
+    // Generate S3 key for comments
+    const s3Key = `instagram/acquisition/${username}/reels/${code}/comments.json`;
+    
+    // Prepare comments data with metadata
+    const commentsData = {
+      comments: comments,
+      storedAt: new Date().toISOString(),
+      source: 'hiker-api',
+      version: '1.0',
+      type: 'reel-comments',
+      code: code,
+      username: username,
+      commentCount: comments.length
+    };
+    
+    // Upload comments to S3
+    const uploadCommand = new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: s3Key,
+      Body: JSON.stringify(commentsData, null, 2),
+      ContentType: 'application/json',
+      CacheControl: 'max-age=86400', // 1 day cache
+      Metadata: {
+        code: code,
+        username: username,
+        dataType: 'hiker-reel-comments',
+        commentCount: comments.length.toString(),
+        storedAt: new Date().toISOString()
+      }
+    });
+    
+    await s3Client.send(uploadCommand);
+    
+    const s3Url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${s3Key}`;
+    console.log(`✅ Reel comments stored for ${code}: ${s3Url}`);
+    
+    return s3Url;
+  } catch (error: any) {
+    console.error(`❌ Failed to store reel comments for ${reelData.media.code}:`, error.message);
+    return null;
+  }
+}
+
+// Store individual reel metadata in S3 (excluding comments)
 async function storeReelMetadata(reelData: Reel, username: string): Promise<string | null> {
   try {
     const code = reelData.media.code;
@@ -150,9 +228,18 @@ async function storeReelMetadata(reelData: Reel, username: string): Promise<stri
     // Generate S3 key for individual reel metadata
     const s3Key = `instagram/acquisition/${username}/reels/${code}/metadata.json`;
     
+    // Create a copy of reelData without comments
+    const metadataWithoutComments = {
+      ...reelData,
+      media: {
+        ...reelData.media,
+        comments: undefined // Exclude comments from metadata
+      }
+    };
+    
     // Prepare metadata with timestamp
     const metadata = {
-      ...reelData,
+      ...metadataWithoutComments,
       storedAt: new Date().toISOString(),
       source: 'hiker-api',
       version: '1.0',
@@ -247,11 +334,14 @@ async function saveReel(reelData: Reel): Promise<void> {
     comment_count,
     ig_play_count,
     reshare_count = 0,
+    save_count = 0,
     user,
     coauthor_producers = [],
     video_duration = 0,
     video_versions = [],
     image_versions2,
+    music_metadata,
+    location,
     taken_at,
   } = m;
 
@@ -262,9 +352,13 @@ async function saveReel(reelData: Reel): Promise<void> {
     return;
   }
 
-  // Store full Hiker API reel response as metadata
+  // Store full Hiker API reel response as metadata (excluding comments)
+  // and store comments separately
   if (username) {
-    await storeReelMetadata(reelData, username);
+    await Promise.all([
+      storeReelMetadata(reelData, username),
+      storeReelComments(reelData, username)
+    ]);
   }
 
   // Choose nearest quality
@@ -312,6 +406,11 @@ async function saveReel(reelData: Reel): Promise<void> {
     comment_count,
     ig_play_count,
     reshare_count,
+    favorites_count: save_count,
+    audio_id: music_metadata?.music_id || music_metadata?.music_canonical_id || null,
+    audio_title: music_metadata?.song_name || null,
+    audio_url: music_metadata?.preview_url || null,
+    location: location?.name || null,
     coauthor_producers,
     image_url: thumbnail_s3_url,
     video_url: null as string | null,

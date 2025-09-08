@@ -1,40 +1,46 @@
-# Instagram Content Collector Lambda
+# 🎥 Instagram Content Collector Lambda
+
+> **Sophisticated content acquisition system with advanced media handling and multi-runtime support**
 
 A sophisticated TypeScript-based AWS Lambda function for collecting and managing Instagram reels content, featuring advanced media handling, intelligent content processing, and multi-runtime support (Bun, Node.js, or Deno).
 
-## Core Features
+---
 
-- **Smart Content Collection**
+## ✨ Core Features
 
-  - Automated Instagram reel collection with pagination support
-  - Intelligent date-based content fetching with configurable lookback periods
-  - Concurrent download management with customizable limits
-  - Video quality selection and duration filtering
+- 🤖 **Smart Content Collection**
 
-- **Storage & Processing**
+  - ✅ Automated Instagram reel collection with pagination support
+  - ✅ Intelligent date-based content fetching with configurable lookback periods
+  - ✅ Concurrent download management with customizable limits
+  - ✅ Video quality selection and duration filtering
 
-  - AWS S3 for media storage
-  - Aurora PostgreSQL for metadata storage
-  - Automatic thumbnail extraction and processing
-  - Configurable video quality selection
-  - Protected content handling with watch status tracking
+- 💾 **Storage & Processing**
 
-- **Runtime Support**
+  - ✅ AWS S3 for media storage
+  - ✅ Aurora PostgreSQL for metadata storage
+  - ✅ Automatic thumbnail extraction and processing
+  - ✅ Configurable video quality selection
+  - ✅ Protected content handling with watch status tracking
 
-  - Primary support for Bun runtime (recommended for performance)
-  - Compatible with Node.js 18+ runtime
-  - Adaptable for Deno runtime
-  - Docker support for all runtime environments
+- ⚙️ **Runtime Support**
 
-- **Deployment Automation**
-  - Streamlined AWS ECR image deployment
-  - Platform-specific build optimization
-  - Automatic repository creation
-  - Integrated cleanup and error handling
+  - ✅ Primary support for Bun runtime (recommended for performance)
+  - ✅ Compatible with Node.js 18+ runtime
+  - ✅ Adaptable for Deno runtime
+  - ✅ Docker support for all runtime environments
 
-## Technical Specifications
+- 🚀 **Deployment Automation**
+  - ✅ Streamlined AWS ECR image deployment
+  - ✅ Platform-specific build optimization
+  - ✅ Automatic repository creation
+  - ✅ Integrated cleanup and error handling
 
-### Content Processing Features
+---
+
+## 🛠️ Technical Specifications
+
+### 🎬 Content Processing Features
 
 - **Video Processing**
 
@@ -47,32 +53,34 @@ A sophisticated TypeScript-based AWS Lambda function for collecting and managing
   - Exponential backoff retry mechanism
   - Debug mode for API response inspection
 
-### Core Functions
+### 🧠 Core Functions
 
-#### Content Collection
+#### 📦 Content Collection
 
 - `getUserClips(userId: string, pageId?: string)`: Fetches paginated reels with error handling and handles API responses for user content
 - `fetchAndProcessReels(userId: string, cutoff: Date)`: Manages pagination and content processing flow with automatic retry logic
 - `processReels(items: Reel[], cutoff: Date)`: Filters and processes reel batches based on publication date
 
-#### Media Management
+#### 📷 Media Management
 
 - `uploadThumbnailToS3(url: string, code: string)`: Handles thumbnail processing and S3 upload with organized storage paths
 - `saveReel(reelData: Reel)`: Comprehensive reel processing including video quality selection, thumbnail extraction, and metadata storage
 - `calculateCutoffDate(lastFetched?: string)`: Determines content fetch window based on last fetch date or configurable lookback period
 
-#### User Management
+#### 👤 User Management
 
 - `validateEvent(event: any)`: Validates incoming event data across multiple sources (SQS, API Gateway, direct invocation)
 - `getUserInfo(username: string)`: Retrieves user profile and fetch history with deactivation detection
 - `updateUserLastFetched(username: string)`: Maintains fetch tracking for intelligent content collection scheduling
 
-#### Utility Functions
+#### 🛠️ Utility Functions
 
 - `sleep(ms: number)`: Facilitates controlled delays for rate limiting and retry mechanisms
 - `handleApiError(error: AxiosError, op: string)`: Specialized error handling for API interactions
 
-## Environment Configuration
+---
+
+## 🔧 Environment Configuration
 
 Create a `.env` file with the following configuration:
 
@@ -104,7 +112,9 @@ HIKER_REQUEST_DELAY_MS=300     # Delay between API requests
 DEBUG_HIKER=false              # API response inspection mode
 ```
 
-## Database Schema
+---
+
+## 🗃️ Database Schema
 
 ### insta_profiles
 
@@ -137,7 +147,9 @@ DEBUG_HIKER=false              # API response inspection mode
 - `last_fetched`: Latest fetch timestamp
 - `is_deactivated`: Account status flag
 
-## Runtime Support Details
+---
+
+## ⚙️ Runtime Support Details
 
 ### Bun Runtime (Recommended)
 
@@ -164,7 +176,54 @@ Requires minimal adaptation of import statements and TypeScript configuration.
 deno run --allow-net --allow-env --allow-read index.ts
 ```
 
-## Testing locally
+---
+
+## 🚀 Usage
+
+### 📥 Input Format
+
+The Lambda accepts Instagram usernames in multiple formats:
+
+**Direct Invocation:**
+
+```json
+{
+  "username": "oriane_xyz"
+}
+```
+
+**API Gateway Event:**
+
+```json
+{
+  "body": "{\"username\": \"oriane_xyz\"}"
+}
+```
+
+**SQS Event:**
+
+```json
+{
+  "Records": [
+    {
+      "body": "{\"username\": \"oriane_xyz\"}"
+    }
+  ]
+}
+```
+
+### 📤 Response Format
+
+```json
+{
+  "statusCode": 200,
+  "body": "{\"message\": \"Collected 15 reels for oriane_xyz\", \"count\": 15}"
+}
+```
+
+---
+
+## 🧪 Testing Locally
 
 The project includes a test file (`test.ts`) that simulates different event sources:
 
@@ -176,9 +235,11 @@ bun test
 npm test
 ```
 
-The test script simulates an API Gateway event with a sample Instagram username ('i24news') to verify the entire collection flow.
+The test script simulates an API Gateway event with a sample Instagram username ('oriane_xyz') to verify the entire collection flow.
 
-## Docker Support
+---
+
+## 🐳 Docker Support
 
 ### Bun Runtime
 
@@ -194,7 +255,9 @@ docker build -f Dockerfile.node -t instagram-collector .
 docker run -it --env-file .env instagram-collector
 ```
 
-## Deployment
+---
+
+## 🚀 Deployment
 
 The project includes a `push_image.sh` script for automated deployment to AWS:
 
@@ -212,7 +275,7 @@ This script performs the following operations:
 5. Handles cleanup of temporary files
 6. Includes error handling and validation steps throughout the process
 
-### Deployment Configuration
+### 🔧 Deployment Configuration
 
 The `push_image.sh` script uses these configuration variables:
 
@@ -222,42 +285,52 @@ The `push_image.sh` script uses these configuration variables:
 - `IMAGE_NAME`: ECR repository name
 - `ROLE`: IAM role for execution
 
-## Error Handling
+---
 
-- Comprehensive API error handling with retry mechanism and exponential backoff
-- S3 upload failure management with detailed error logging
-- Database operation error handling with transaction safety
-- Rate limiting protection with configurable delays
-- Invalid profile handling with automatic deactivation detection
-- Media processing error recovery with partial success capabilities
-- Deployment error handling with descriptive messaging
+## ⚠️ Error Handling
 
-## Performance Considerations
+- 🌐 Comprehensive API error handling with retry mechanism and exponential backoff
+- 💾 S3 upload failure management with detailed error logging
+- 📊 Database operation error handling with transaction safety
+- 🚦 Rate limiting protection with configurable delays
+- ❌ Invalid profile handling with automatic deactivation detection
+- ⚙️ Media processing error recovery with partial success capabilities
+- 🚀 Deployment error handling with descriptive messaging
 
-- Concurrent download management with configurable limits
-- Configurable quality selection for bandwidth optimization
-- Smart content filtering based on publication date
-- Efficient pagination handling with early termination
-- Resource-aware processing with timeout protection
-- Rate-limited API interactions to prevent throttling
+---
 
-## Security Features
+## ⚡ Performance Considerations
 
-- Protected content handling with special processing rules
-- Secure credential management with environment isolation
-- S3 secure upload with proper content type enforcement
-- API rate limiting to prevent abuse
-- Access key protection with runtime-specific handling
-- Deployment security with ephemeral credentials
+- 🔄 Concurrent download management with configurable limits
+- ⚙️ Configurable quality selection for bandwidth optimization
+- 🤖 Smart content filtering based on publication date
+- ⚡ Efficient pagination handling with early termination
+- 🚪 Resource-aware processing with timeout protection
+- 🚦 Rate-limited API interactions to prevent throttling
 
-## Contributing
+---
+
+## 🔒 Security Features
+
+- 🚫 Protected content handling with special processing rules
+- 🔐 Secure credential management with environment isolation
+- 💾 S3 secure upload with proper content type enforcement
+- 🚦 API rate limiting to prevent abuse
+- 🔑 Access key protection with runtime-specific handling
+- 🚀 Deployment security with ephemeral credentials
+
+---
+
+## 🤝 Contributing
 
 1. Fork the repository
 2. Create your feature branch
 3. Implement changes with tests
 4. Submit a pull request
 
-## License
+---
+
+## 📄 License
 
 © 2025 Oriane Inc. All Rights Reserved.
 
