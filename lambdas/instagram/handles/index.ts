@@ -26,6 +26,9 @@ const pool = new Pool({
   ssl: {
     rejectUnauthorized: false, // AWS RDS requires SSL but uses self-signed certs
   },
+  max: 20, // Maximum number of clients in the pool
+  idleTimeoutMillis: 30000, // Close idle clients after 30 seconds
+  connectionTimeoutMillis: 2000, // Return an error after 2 seconds if connection could not be established
 });
 
 // Sleep helper
@@ -183,26 +186,31 @@ async function findOrCreateOrianeUser(username: string): Promise<number | null> 
     );
     
     if (findResult.rows.length > 0) {
+      // Update existing user to ensure is_watched = true and update timestamps
+      await client.query(
+        'UPDATE oriane_users SET is_watched = true, last_fetched = NOW(), last_checked = NOW() WHERE username = $1',
+        [username]
+      );
       return findResult.rows[0].id;
     }
     
-    // If not found, create a new one with basic information
+    // If not found, create a new one with all required fields
     const insertResult = await client.query(`
       INSERT INTO oriane_users (
         username, 
-        check_frequency, 
-        priority, 
+        environment,
         is_creator, 
         is_watched, 
         is_deactivated, 
         state_error, 
-        account_status, 
-        environment, 
-        next_check_at, 
-        created_at
+        account_status,
+        error_message,
+        created_at,
+        first_fetched,
+        last_fetched,
+        last_checked
       ) VALUES (
-        $1, 43200, 'medium', true, false, false, false, 'Pending', 
-        $2, NOW(), NOW()
+        $1, $2, true, true, false, false, 'Pending', null, NOW(), NOW(), NOW(), NOW()
       ) RETURNING id
     `, [username, process.env.ENVIRONMENT || 'production']);
     
@@ -347,7 +355,13 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
       category: externalUserProfile.category || null,
       average_likes: externalUserProfile.average_like_count || 0,
       average_comments: externalUserProfile.average_comment_count || 0,
-      last_updated: new Date()
+      last_updated: new Date(),
+      // Additional fields for complete schema
+      engagement_rate: null, // Will be calculated later
+      last_post_date: null, // Not available from profile API
+      account_ref: null, // Not available from profile API
+      is_tracked: true, // Set to true for users added via handles lambda
+      is_onboarded: false // Set to false initially
     };
     
     await client.query(`
@@ -355,9 +369,11 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
         user_id, username, full_name, biography, followers_count, following_count, 
         media_count, posts_count, is_verified, is_private, profile_pic, public_email, external_url,
         oriane_user_id, platform, account_type, is_business_account, category,
-        average_likes, average_comments, last_updated, created_at, updated_at
+        average_likes, average_comments, last_updated, created_at, updated_at,
+        engagement_rate, last_post_date, account_ref, is_tracked, is_onboarded
       ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, NOW(), NOW()
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, NOW(), NOW(),
+        $22, $23, $24, $25, $26
       )
       ON CONFLICT (user_id) DO UPDATE SET
         username = EXCLUDED.username,
@@ -378,6 +394,11 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
         average_likes = EXCLUDED.average_likes,
         average_comments = EXCLUDED.average_comments,
         last_updated = EXCLUDED.last_updated,
+        engagement_rate = EXCLUDED.engagement_rate,
+        last_post_date = EXCLUDED.last_post_date,
+        account_ref = EXCLUDED.account_ref,
+        is_tracked = EXCLUDED.is_tracked,
+        is_onboarded = EXCLUDED.is_onboarded,
         updated_at = NOW()
     `, [
       profilePayload.user_id,
@@ -400,7 +421,12 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
       profilePayload.category,
       profilePayload.average_likes,
       profilePayload.average_comments,
-      profilePayload.last_updated
+      profilePayload.last_updated,
+      profilePayload.engagement_rate,
+      profilePayload.last_post_date,
+      profilePayload.account_ref,
+      profilePayload.is_tracked,
+      profilePayload.is_onboarded
     ]);
     
     console.log(`Profile for ${profilePayload.username} (Insta User ID: ${profilePayload.user_id}) saved/updated successfully`);
@@ -505,7 +531,7 @@ export const handler = async (event: any): Promise<any> => {
   const parsedEvent = parseEvent(event);
   const usernames = parsedEvent?.usernames || [];
   
-  console.log(`Processing ${usernames.length} usernames`);
+  console.log(`Processing ${usernames.length} usernames: [${usernames.slice(0, 5).join(', ')}${usernames.length > 5 ? '...' : ''}]`);
   
   if (!usernames || !Array.isArray(usernames) || usernames.length === 0) {
     return {
@@ -515,20 +541,48 @@ export const handler = async (event: any): Promise<any> => {
       })
     };
   }
+
+  // Validate usernames - filter out empty strings and invalid usernames
+  const validUsernames = usernames.filter(username => 
+    typeof username === 'string' && 
+    username.trim().length > 0 && 
+    username.trim().length <= 30 && // Instagram username max length
+    /^[a-zA-Z0-9._]+$/.test(username.trim()) // Instagram username pattern
+  );
+
+  // Limit processing to prevent memory issues (max 1000 usernames per invocation)
+  const maxUsernames = 1000;
+  if (validUsernames.length > maxUsernames) {
+    console.warn(`Limiting processing to ${maxUsernames} usernames (received ${validUsernames.length})`);
+    validUsernames.splice(maxUsernames);
+  }
+
+  if (validUsernames.length === 0) {
+    return {
+      statusCode: 400,
+      body: JSON.stringify({
+        error: 'Invalid input: no valid usernames provided'
+      })
+    };
+  }
+
+  if (validUsernames.length !== usernames.length) {
+    console.warn(`Filtered out ${usernames.length - validUsernames.length} invalid usernames`);
+  }
   
   const startTime = Date.now();
   const results: ProfileProcessingResult[] = [];
   
   try {
     // Process profiles with concurrency control
-    const allUsernames = usernames;
+    const allUsernames = validUsernames;
     const profileResults: ProfileProcessingResult[] = [];
     
     // Process usernames in chunks to respect concurrency limits
     for (let i = 0; i < allUsernames.length; i += PROCESSING_CONCURRENCY) {
       const chunk = allUsernames.slice(i, i + PROCESSING_CONCURRENCY);
       const chunkResults = await Promise.all(
-        chunk.map(username => processProfile(username))
+        chunk.map(username => processProfile(username.trim()))
       );
       profileResults.push(...chunkResults);
     }
@@ -547,10 +601,11 @@ export const handler = async (event: any): Promise<any> => {
       body: JSON.stringify({
         message: 'Profile processing completed',
         summary: {
-          total: usernames.length,
+          total: validUsernames.length,
           successful: successCount,
           failed: failureCount,
-          processingTimeMs: processingTime
+          processingTimeMs: processingTime,
+          filtered: usernames.length - validUsernames.length
         },
         results: results
       })

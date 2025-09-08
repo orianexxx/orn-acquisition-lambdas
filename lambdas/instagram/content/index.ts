@@ -12,7 +12,7 @@ const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-
 const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
 const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 3);
 const MAX_COMMENTS_PER_VIDEO = Number(process.env.MAX_COMMENTS_PER_VIDEO || 1000);
-const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 50);
+const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 15);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true' && process.env.NODE_ENV !== 'test';
 
 // Cache the working endpoint to avoid discovery on every call
@@ -166,103 +166,66 @@ async function fetchAllComments(videoData: VideoMetadata, code: string): Promise
 async function tryCommentEndpoints(videoData: VideoMetadata, code: string, cursor?: string): Promise<any> {
   const mediaId = videoData.media.pk || (videoData.media as any).id;
   
-  // Try multiple endpoint patterns that might work
-  const endpoints = [
-    '/v2/media/comments',
-    '/v1/media/comments',
-    `/v2/media/${mediaId}/comments`,
-    `/v1/media/${mediaId}/comments`,
-    `/v2/media/by/code/${code}/comments`,
-    '/api/v1/media/comments'
-  ];
+  // Use the correct /v2/media/comments endpoint with proper parameters
+  const endpoint = '/v2/media/comments';
   
-  for (const endpoint of endpoints) {
-    try {
-      // Try different parameter combinations based on endpoint type
-      let paramSets: any[] = [];
-      
-      // For endpoints that expect media_id as parameter
-      if (endpoint.includes('/v2/media/comments') || endpoint.includes('/v1/media/comments') || endpoint.includes('/api/v1/media/comments')) {
-        paramSets = [
-          { media_id: mediaId, count: COMMENTS_PER_PAGE },
-          { pk: mediaId, count: COMMENTS_PER_PAGE },
-          { id: mediaId, count: COMMENTS_PER_PAGE },
-          { code: code, count: COMMENTS_PER_PAGE },
-          // Try without count parameter
-          { media_id: mediaId },
-          { pk: mediaId },
-          { code: code }
-        ];
-      }
-      // For endpoints with media_id in path, try minimal parameters
-      else if (endpoint.includes(mediaId.toString()) || endpoint.includes(code)) {
-        paramSets = [
-          { count: COMMENTS_PER_PAGE },
-          { limit: COMMENTS_PER_PAGE },
-          {}, // No parameters for path-based endpoints
-        ];
-      }
-      
-      // Add cursor parameters if provided
-      if (cursor) {
-        paramSets.forEach(params => {
-          params.cursor = cursor;
-          params.page_id = cursor;
-          params.next_cursor = cursor;
-          params.max_id = cursor;
-        });
-      }
-      
-      for (const params of paramSets) {
-        try {
-          console.log(`🔍 Trying comment endpoint: ${endpoint} with params:`, Object.keys(params).length > 0 ? params : 'no params');
-          const response = await hikerApiClient.get(endpoint, Object.keys(params).length > 0 ? { params } : {});
-          
-          // Check for various response structures
-          if (response.data) {
-            const comments = response.data.comments || response.data.data || response.data.items || response.data.edges;
-            if (comments && Array.isArray(comments) && comments.length > 0) {
-              console.log(`✅ Comments endpoint working: ${endpoint} - found ${comments.length} comments`);
-              return {
-                comments: comments,
-                next_cursor: response.data.next_cursor || response.data.nextCursor || response.data.page_id || response.data.page_info?.end_cursor,
-                has_more: response.data.has_more || response.data.hasMore || response.data.page_info?.has_next_page
-              };
-            } else if (response.data.status === 'ok' && comments !== undefined) {
-              // Even if comments array is empty, this might be a valid response
-              console.log(`✅ Comments endpoint working: ${endpoint} - empty comments array`);
-              return {
-                comments: comments || [],
-                next_cursor: null,
-                has_more: false
-              };
-            }
-          }
-        } catch (innerError: any) {
-          if (innerError.response?.status === 422) {
-            console.log(`⚠️ 422 error for ${endpoint} with params ${JSON.stringify(params)}: API doesn't accept these parameters`);
-          } else {
-            console.log(`⚠️ Failed ${endpoint} with params ${JSON.stringify(params)}: ${innerError.message}`);
-          }
-          continue;
-        }
-      }
-      
-    } catch (error: any) {
-      if (error.response?.status === 422) {
-        console.log(`⚠️ 422 error for endpoint ${endpoint}: API structure may have changed`);
-      } else {
-        const is404 = await handleApiError(error as AxiosError, `tryCommentEndpoint(${endpoint})`);
-        if (!is404) {
-          console.error(`❌ Comment endpoint ${endpoint} failed:`, error.message);
-        }
-      }
-      continue;
+  try {
+    // Build parameters according to the API documentation
+    const params: any = {
+      id: mediaId
+    };
+    
+    // Add pagination cursor if provided
+    if (cursor) {
+      params.page_id = cursor;
     }
+    
+    console.log(`🔍 Trying comment endpoint: ${endpoint} with params:`, params);
+    const response = await hikerApiClient.get(endpoint, { params });
+    
+    // Check for the documented response structure
+    if (response.data && response.data.response) {
+      const comments = response.data.response.items || response.data.response.comments || [];
+      const nextPageId = response.data.next_page_id;
+      
+      if (Array.isArray(comments)) {
+        console.log(`✅ Comments endpoint working: ${endpoint} - found ${comments.length} comments`);
+        return {
+          comments: comments,
+          next_cursor: nextPageId,
+          has_more: !!nextPageId
+        };
+      }
+    }
+    
+    // Fallback: check for other possible response structures
+    const comments = response.data.comments || response.data.data || response.data.items || response.data.edges;
+    if (comments && Array.isArray(comments)) {
+      console.log(`✅ Comments endpoint working (fallback): ${endpoint} - found ${comments.length} comments`);
+      return {
+        comments: comments,
+        next_cursor: response.data.next_cursor || response.data.next_page_id || response.data.page_id,
+        has_more: response.data.has_more || response.data.hasMore || !!response.data.next_page_id
+      };
+    }
+    
+    console.log(`⚠️ No comments found in response for ${code}`);
+    return {
+      comments: [],
+      next_cursor: null,
+      has_more: false
+    };
+    
+  } catch (error: any) {
+    if (error.response?.status === 422) {
+      console.log(`⚠️ 422 error for ${endpoint}: API validation error - ${error.response?.data?.detail || error.message}`);
+    } else if (error.response?.status === 404) {
+      console.log(`⚠️ 404 error for ${endpoint}: Media not found or no comments available`);
+    } else {
+      console.error(`❌ Comment endpoint ${endpoint} failed:`, error.message);
+    }
+    return null;
   }
-  
-  console.log(`⚠️ No working comment endpoints found for ${code} (all endpoints returned errors)`);
-  return null;
 }
 
 // Store video comments separately in S3 with pagination support
@@ -334,7 +297,13 @@ async function storeVideoComments(videoData: VideoMetadata, code: string): Promi
     
     return s3Url;
   } catch (error: any) {
-    console.error(`❌ Failed to store video comments for ${code}:`, error.message);
+    // Check if it's an S3 permissions error
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.warn(`⚠️ S3 permissions issue for ${code} comments storage - continuing without S3 storage`);
+      console.warn(`   Error: ${error.message}`);
+    } else {
+      console.error(`❌ Failed to store video comments for ${code}:`, error.message);
+    }
     return null;
   }
 }
@@ -386,7 +355,13 @@ async function storeVideoMetadata(videoData: VideoMetadata, code: string): Promi
     
     return s3Url;
   } catch (error: any) {
-    console.error(`❌ Failed to store video metadata for ${code}:`, error.message);
+    // Check if it's an S3 permissions error
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.warn(`⚠️ S3 permissions issue for ${code} metadata storage - continuing without S3 storage`);
+      console.warn(`   Error: ${error.message}`);
+    } else {
+      console.error(`❌ Failed to store video metadata for ${code}:`, error.message);
+    }
     return null;
   }
 }
@@ -507,16 +482,27 @@ async function tryUpsert(record: any, code: string): Promise<any> {
 }
 
 // Thumbnail upload (buffered)
-async function uploadThumbnailToS3(url: string, code: string): Promise<string> {
-  const resp = await axios.get<ArrayBuffer>(url, { responseType: 'arraybuffer', timeout: 60_000 });
-  const key = `instagram/${code}/thumbnail.jpg`;
-  await s3Client.send(new PutObjectCommand({
-    Bucket: S3_BUCKET,
-    Key: key,
-    Body: new Uint8Array(resp.data),
-    ContentType: 'image/jpeg',
-  }));
-  return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+async function uploadThumbnailToS3(url: string, code: string): Promise<string | null> {
+  try {
+    const resp = await axios.get<ArrayBuffer>(url, { responseType: 'arraybuffer', timeout: 60_000 });
+    const key = `instagram/${code}/thumbnail.jpg`;
+    await s3Client.send(new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: key,
+      Body: new Uint8Array(resp.data),
+      ContentType: 'image/jpeg',
+    }));
+    return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+  } catch (error: any) {
+    // Check if it's an S3 permissions error
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.warn(`⚠️ S3 permissions issue for ${code} thumbnail upload - continuing without thumbnail storage`);
+      console.warn(`   Error: ${error.message}`);
+    } else {
+      console.error(`Thumbnail upload failed for ${code}:`, error.message);
+    }
+    return null;
+  }
 }
 
 // Update or create video record with fresh metadata
@@ -560,11 +546,7 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
   let thumbnail_s3_url: string | null = null;
   const thumb = image_versions2?.candidates?.[0]?.url;
   if (thumb) {
-    try {
-      thumbnail_s3_url = await uploadThumbnailToS3(thumb, code);
-    } catch (e) {
-      console.error(`Thumbnail upload failed for ${code}:`, e);
-    }
+    thumbnail_s3_url = await uploadThumbnailToS3(thumb, code);
   }
 
   // Build the record with updated metadata

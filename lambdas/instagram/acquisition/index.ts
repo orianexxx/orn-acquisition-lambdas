@@ -181,6 +181,22 @@ async function tryCommentEndpoints(code: string, cursor?: string, mediaId?: stri
     {
       endpoint: '/v2/media/comments',
       params: (code: string, cursor?: string) => ({
+        pk: mediaId || code,
+        ...(cursor && { cursor }),
+        count: COMMENTS_PER_PAGE
+      })
+    },
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        id: mediaId || code,
+        ...(cursor && { cursor }),
+        count: COMMENTS_PER_PAGE
+      })
+    },
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
         code: code,
         ...(cursor && { page_id: cursor }),
         count: COMMENTS_PER_PAGE
@@ -192,6 +208,21 @@ async function tryCommentEndpoints(code: string, cursor?: string, mediaId?: stri
         shortcode: code,
         ...(cursor && { cursor }),
         limit: COMMENTS_PER_PAGE
+      })
+    },
+    // Try without count parameter for endpoints that might not require it
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        media_id: mediaId || code,
+        ...(cursor && { cursor })
+      })
+    },
+    {
+      endpoint: '/v2/media/comments',
+      params: (code: string, cursor?: string) => ({
+        code: code,
+        ...(cursor && { page_id: cursor })
       })
     }
   ];
@@ -273,7 +304,11 @@ async function storeCollectionMetadata(apiResponse: HikerApiResponse, userId: st
     
     return s3Url;
   } catch (error: any) {
-    console.error(`❌ Failed to store collection metadata for user ${userId}:`, error.message);
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.error(`❌ S3 Access Denied for collection metadata storage for user ${userId}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+    } else {
+      console.error(`❌ Failed to store collection metadata for user ${userId}:`, error.message);
+    }
     return null;
   }
 }
@@ -350,7 +385,11 @@ async function storeReelComments(reelData: Reel, username: string): Promise<stri
     
     return s3Url;
   } catch (error: any) {
-    console.error(`❌ Failed to store reel comments for ${reelData.media.code}:`, error.message);
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.error(`❌ S3 Access Denied for reel comments storage for ${reelData.media.code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+    } else {
+      console.error(`❌ Failed to store reel comments for ${reelData.media.code}:`, error.message);
+    }
     return null;
   }
 }
@@ -405,7 +444,11 @@ async function storeReelMetadata(reelData: Reel, username: string): Promise<stri
     
     return s3Url;
   } catch (error: any) {
-    console.error(`❌ Failed to store reel metadata for ${reelData.media.code}:`, error.message);
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.error(`❌ S3 Access Denied for reel metadata storage for ${reelData.media.code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+    } else {
+      console.error(`❌ Failed to store reel metadata for ${reelData.media.code}:`, error.message);
+    }
     return null;
   }
 }
@@ -425,16 +468,25 @@ async function getUserClips(userId: string, pageId?: string): Promise<HikerApiRe
 }
 
 // Thumbnail upload (buffered)
-async function uploadThumbnailToS3(url: string, code: string): Promise<string> {
-  const resp = await axios.get<ArrayBuffer>(url, { responseType: 'arraybuffer', timeout: 60_000 });
-  const key = `instagram/${code}/thumbnail.jpg`;
-  await s3Client.send(new PutObjectCommand({
-    Bucket: S3_BUCKET,
-    Key: key,
-    Body: new Uint8Array(resp.data),
-    ContentType: 'image/jpeg',
-  }));
-  return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+async function uploadThumbnailToS3(url: string, code: string): Promise<string | null> {
+  try {
+    const resp = await axios.get<ArrayBuffer>(url, { responseType: 'arraybuffer', timeout: 60_000 });
+    const key = `instagram/${code}/thumbnail.jpg`;
+    await s3Client.send(new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: key,
+      Body: new Uint8Array(resp.data),
+      ContentType: 'image/jpeg',
+    }));
+    return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+  } catch (error: any) {
+    if (error.name === 'AccessDenied' || error.Code === 'AccessDenied') {
+      console.error(`❌ S3 Access Denied for thumbnail upload to ${code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+    } else {
+      console.error(`❌ Thumbnail upload failed for ${code}:`, error.message);
+    }
+    return null;
+  }
 }
 
 // Helper to attempt upsert and return error if any
@@ -546,7 +598,14 @@ async function saveReel(reelData: Reel): Promise<void> {
 
   // Protected => mark watched only
   if ((protRes?.rowCount || 0) > 0) {
-    const err = await tryUpsert({ media_id, code, is_watched: true }, code);
+    const protectedRecord = {
+      media_id,
+      code,
+      is_watched: true,
+      last_refreshed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const err = await tryUpsert(protectedRecord, code);
     if (err) console.error(`Error marking protected ${code}:`, err);
     return;
   }
@@ -574,6 +633,18 @@ async function saveReel(reelData: Reel): Promise<void> {
     duration: video_duration,
     is_downloaded: false,
     is_watched: true,
+    // Additional required columns
+    created_at: new Date().toISOString(),
+    is_monitored: true, // Set to true for acquisition lambda since these are monitored profiles
+    is_extracted: false,
+    is_removed: false,
+    last_refreshed_at: new Date().toISOString(),
+    monitored_by: [actualUsername], // Track which username this was monitored by
+    search_text: '', // Will be populated by search indexing
+    is_embedded: false,
+    frames: null,
+    is_cropped: false,
+    updated_at: new Date().toISOString(),
   };
 
   // Skip long videos
@@ -604,8 +675,12 @@ async function saveReel(reelData: Reel): Promise<void> {
     record.video_url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
     record.is_downloaded = true;
     console.log(`✅ Uploaded video for ${code}`);
-  } catch (e) {
-    console.error(`❌ Video upload failed for ${code}:`, e);
+  } catch (e: any) {
+    if (e.name === 'AccessDenied' || e.Code === 'AccessDenied') {
+      console.error(`❌ S3 Access Denied for video upload to ${code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+    } else {
+      console.error(`❌ Video upload failed for ${code}:`, e.message);
+    }
   }
 
   // Upsert final record

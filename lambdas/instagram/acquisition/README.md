@@ -147,28 +147,58 @@ DEBUG_HIKER=false              # API response inspection mode
 
 ### insta_content
 
+**Core Fields:**
+
 - `media_id`: Unique content identifier (primary key)
 - `code`: Instagram shortcode (unique)
 - `username`: Creator username (from monitored profiles)
 - `user_id`: Creator ID (from monitored profiles)
 - `caption`: Content caption text
 - `publish_date`: Publication timestamp (ISO string)
+- `created_at`: Record creation timestamp
+- `updated_at`: Last metadata update timestamp
+
+**Engagement Metrics:**
+
 - `like_count`: Like counter
 - `comment_count`: Comment counter
 - `ig_play_count`: Play counter
 - `reshare_count`: Share counter
 - `favorites_count`: Save counter
+
+**Media Information:**
+
 - `video_url`: S3 video storage URL
 - `image_url`: S3 thumbnail URL
 - `duration`: Video duration in seconds
+- `coauthor_producers`: Co-creator array (JSON)
+
+**Audio Information:**
+
 - `audio_id`: Music/audio identifier
 - `audio_title`: Song name
 - `audio_url`: Audio preview URL
+
+**Location & Metadata:**
+
 - `location`: Location name
-- `coauthor_producers`: Co-creator array (JSON)
+- `frames`: Video frame count (optional)
+- `search_text`: Searchable text content (populated by indexing)
+
+**Processing Flags:**
+
 - `is_downloaded`: Download status flag
 - `is_watched`: Watch status flag
-- `is_monitored`: Protection status flag
+- `is_monitored`: Whether this content is from monitored profiles (default: true)
+- `is_extracted`: Content extraction status (default: false)
+- `is_removed`: Content removal status (default: false)
+- `is_embedded`: Embedding status (default: false)
+- `is_cropped`: Cropping status (default: false)
+
+**Monitoring & Tracking:**
+
+- `monitored_by`: Array of usernames that monitor this content (includes actual monitored username)
+- `last_refreshed_at`: Last data refresh timestamp
 
 ### oriane_users
 

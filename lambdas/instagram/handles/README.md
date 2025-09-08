@@ -70,7 +70,8 @@ The Lambda accepts Instagram usernames in multiple formats:
       "total": 3,
       "successful": 2,
       "failed": 1,
-      "processingTimeMs": 1500
+      "processingTimeMs": 1500,
+      "filtered": 0
     },
     "results": [
       {
@@ -87,6 +88,14 @@ The Lambda accepts Instagram usernames in multiple formats:
   }
 }
 ```
+
+**Response Fields:**
+
+- `total`: Number of valid usernames processed
+- `successful`: Number of profiles successfully processed
+- `failed`: Number of profiles that failed processing
+- `processingTimeMs`: Total processing time in milliseconds
+- `filtered`: Number of invalid usernames filtered out during validation
 
 ---
 
@@ -126,11 +135,15 @@ Optional environment variables:
 - ✅ **Database Upserts**: Uses INSERT ... ON CONFLICT for efficient profile updates
 - ✅ **Profile Picture Storage**: Downloads and stores profile pictures to S3 with 1-year cache headers
 - ✅ **Full Metadata Storage**: Stores complete Hiker API response as JSON in S3 for audit trail and data recovery
-- ✅ **Timestamp Tracking**: Tracks both creation and update timestamps for profiles
+- ✅ **Complete Schema Compliance**: Populates all required fields in both `oriane_users` and `insta_profiles` tables
+- ✅ **Automatic User Watching**: All users added via handles lambda are automatically marked as `is_watched = true`
+- ✅ **Timestamp Tracking**: Tracks creation, first fetch, and last fetch timestamps for comprehensive audit trail
 - ✅ **Error Handling**: Comprehensive error handling with detailed result reporting for 404, 429, and network errors
-- ✅ **User Management**: Automatically creates OrianeUser records for new usernames with default settings
+- ✅ **User Management**: Automatically creates OrianeUser records for new usernames with proper default settings
 - ✅ **Multi-Source Events**: Handles direct invocation, API Gateway, and SQS event formats
 - ✅ **Connection Pooling**: Uses PostgreSQL connection pooling for efficient database operations
+- ✅ **Input Validation**: Comprehensive username validation with Instagram pattern matching and length limits
+- ✅ **Memory Protection**: Automatic batch size limiting to prevent Lambda timeouts and memory issues
 
 ---
 
@@ -139,13 +152,20 @@ Optional environment variables:
 For each username, the lambda follows this sequence:
 
 1. **API Call**: Fetches profile data from Hiker API with retry logic
-2. **User Management**: Finds or creates OrianeUser record in database
+2. **User Management**: Finds or creates OrianeUser record with `is_watched = true` and all required fields
 3. **Metadata Storage**: Saves complete Hiker API response to S3 as JSON
 4. **Image Processing**: Downloads profile picture and uploads to S3
-5. **Database Update**: Saves/updates structured profile data in `insta_profiles` table
+5. **Database Update**: Saves/updates structured profile data in `insta_profiles` table with all required fields
 6. **Rate Limiting**: Adds delay before processing next username
 
-The lambda processes usernames in chunks to maintain concurrency while respecting rate limits.
+**Key Behaviors:**
+
+- All users added via handles lambda are automatically marked as `is_watched = true`
+- All required database fields are populated with appropriate default values
+- The lambda processes usernames in chunks to maintain concurrency while respecting rate limits
+- Profile updates use INSERT ... ON CONFLICT to handle existing records gracefully
+- Input validation filters out invalid usernames before processing begins
+- Memory protection limits processing to 1000 usernames per invocation
 
 ---
 
@@ -157,26 +177,98 @@ The lambda works with two main tables:
 
 Stores basic user information and tracking metadata. When a new username is processed, the lambda automatically creates an OrianeUser record with:
 
-- Username from Instagram
-- Check frequency: 12 hours (43200 seconds)
-- Priority: medium
-- Creator flag: true
-- Account status: Pending
-- Environment: production (or from ENVIRONMENT env var)
+- **username**: Instagram username
+- **environment**: Environment name (from ENVIRONMENT env var or 'production')
+- **is_creator**: Set to `true` for all users added via handles lambda
+- **is_watched**: Set to `true` for all users added via handles lambda (always watched)
+- **is_deactivated**: Set to `false` initially
+- **state_error**: Set to `false` initially
+- **account_status**: Set to 'Pending' initially
+- **created_at**: Timestamp when record was created
+- **first_fetched**: Timestamp when profile was first fetched
+- **last_fetched**: Timestamp when profile was last fetched
 
 ### `insta_profiles`
 
-Stores detailed Instagram profile information including:
+Stores detailed Instagram profile information including all required fields:
 
-- Basic profile data (username, full_name, biography)
-- Follower/following counts and media counts
-- S3-hosted profile picture URLs (stored as `https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/pfp.jpg`)
-- Complete Hiker API responses (stored as `https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/metadata.json`)
-- Verification status and privacy settings
-- Business account information and categories
-- Engagement metrics (average likes/comments)
-- Creation and update timestamps
-- Foreign key relationship to `oriane_users` table
+**Core Profile Data:**
+
+- **user_id**: Instagram's internal user ID (primary key)
+- **username**: Instagram username
+- **full_name**: Display name from Instagram
+- **biography**: Profile bio text
+- **profile_pic**: S3-hosted profile picture URL (`https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/pfp.jpg`)
+
+**Engagement Metrics:**
+
+- **followers_count**: Number of followers
+- **following_count**: Number of following
+- **media_count**: Total media count
+- **posts_count**: Number of posts
+- **average_likes**: Average likes per post
+- **average_comments**: Average comments per post
+- **engagement_rate**: Calculated engagement rate (set to null initially)
+
+**Account Information:**
+
+- **is_verified**: Verification status
+- **is_private**: Privacy setting
+- **is_business_account**: Business account flag
+- **account_type**: Account type from Instagram
+- **category**: Business category (if applicable)
+- **external_url**: External website URL
+- **public_email**: Public email address
+
+**Tracking & Status:**
+
+- **is_tracked**: Set to `true` for users added via handles lambda
+- **is_onboarded**: Set to `false` initially
+- **last_post_date**: Date of last post (set to null initially)
+- **account_ref**: Account reference (set to null initially)
+- **last_updated**: Last profile update timestamp
+
+**System Fields:**
+
+- **oriane_user_id**: Foreign key to `oriane_users` table
+- **platform**: Always set to 'Instagram'
+- **created_at**: Record creation timestamp
+- **updated_at**: Last update timestamp
+
+**Metadata Storage:**
+
+- Complete Hiker API responses stored in S3 as JSON (`https://oriane-handles.s3.us-east-1.amazonaws.com/instagram/<username>/metadata.json`)
+
+---
+
+## 🔍 Input Validation
+
+The lambda performs comprehensive validation on all input usernames:
+
+**Validation Rules:**
+
+- ✅ **Type Check**: Must be a string
+- ✅ **Length Check**: 1-30 characters (Instagram username limits)
+- ✅ **Pattern Check**: Only alphanumeric characters, dots, and underscores (`/^[a-zA-Z0-9._]+$/`)
+- ✅ **Empty Filter**: Removes empty strings and whitespace-only usernames
+- ✅ **Batch Limit**: Maximum 1000 usernames per invocation to prevent memory issues
+
+**Validation Behavior:**
+
+- Invalid usernames are filtered out before processing begins
+- A warning is logged if any usernames are filtered
+- The response includes a `filtered` count showing how many usernames were removed
+- Processing continues with only valid usernames
+
+**Example:**
+
+```json
+{
+  "usernames": ["valid_user", "", "invalid@user", "another_valid_user", "x".repeat(35)]
+}
+```
+
+Results in processing only: `["valid_user", "another_valid_user"]` with `filtered: 3`
 
 ---
 
@@ -192,6 +284,33 @@ The lambda handles various error scenarios:
 - 📊 **Partial Success**: Continues processing other usernames even if some fail
 
 All errors are logged and reported in the response results with specific error messages.
+
+---
+
+## 🔄 Recent Updates
+
+**Latest Improvements (v2.0)**
+
+- ✅ **Input Validation & Sanitization**: Comprehensive username validation with Instagram pattern matching
+- ✅ **Memory Protection**: Automatic limiting to 1000 usernames per invocation to prevent memory issues
+- ✅ **Enhanced Error Reporting**: Detailed validation results with filtered username counts
+- ✅ **Improved Logging**: Better visibility into processing with username previews and validation warnings
+- ✅ **Database Connection Optimization**: Enhanced connection pool configuration with proper timeouts
+
+**Database Schema Compliance (v1.0)**
+
+- ✅ **Complete Field Population**: All required fields in both `oriane_users` and `insta_profiles` tables are now populated
+- ✅ **Automatic User Watching**: All users added via handles lambda are automatically marked as `is_watched = true`
+- ✅ **Enhanced Timestamp Tracking**: Added `first_fetched`, `last_fetched`, and `last_checked` timestamps to `oriane_users`
+- ✅ **New Profile Fields**: Added `engagement_rate`, `last_post_date`, `account_ref`, `is_tracked`, and `is_onboarded` to `insta_profiles`
+- ✅ **Improved Default Values**: Better default values for new user records with proper status flags
+
+**Key Features:**
+
+- **Robust Input Validation**: Filters invalid usernames and provides detailed feedback
+- **Memory Safety**: Prevents Lambda timeouts with automatic batch size limiting
+- **Complete Schema Compliance**: All database fields properly populated with appropriate defaults
+- **Enhanced Monitoring**: Comprehensive logging and error reporting for production debugging
 
 ---
 
