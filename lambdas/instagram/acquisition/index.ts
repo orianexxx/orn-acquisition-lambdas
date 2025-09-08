@@ -605,7 +605,7 @@ async function saveReel(reelData: Reel): Promise<void> {
     is_watched: true,
     // Additional required columns
     created_at: new Date().toISOString(),
-    is_monitored: true, // Set to true for acquisition lambda since these are monitored profiles
+    is_monitored: false,
     is_extracted: false,
     is_removed: false,
     last_refreshed_at: new Date().toISOString(),

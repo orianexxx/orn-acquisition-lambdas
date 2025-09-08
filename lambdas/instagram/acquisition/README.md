@@ -189,7 +189,7 @@ DEBUG_HIKER=false              # API response inspection mode
 
 - `is_downloaded`: Download status flag
 - `is_watched`: Watch status flag
-- `is_monitored`: Whether this content is from monitored profiles (default: true)
+- `is_monitored`: Whether this content is from monitored profiles (default: false)
 - `is_extracted`: Content extraction status (default: false)
 - `is_removed`: Content removal status (default: false)
 - `is_embedded`: Embedding status (default: false)
