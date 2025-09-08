@@ -186,9 +186,9 @@ async function findOrCreateOrianeUser(username: string): Promise<number | null> 
     );
     
     if (findResult.rows.length > 0) {
-      // Update existing user to ensure is_watched = true and update timestamps
+      // Update existing user to ensure is_watched = true and update last_checked
       await client.query(
-        'UPDATE oriane_users SET is_watched = true, last_fetched = NOW(), last_checked = NOW() WHERE username = $1',
+        'UPDATE oriane_users SET is_watched = true, last_checked = NOW() WHERE username = $1',
         [username]
       );
       return findResult.rows[0].id;
@@ -210,7 +210,7 @@ async function findOrCreateOrianeUser(username: string): Promise<number | null> 
         last_fetched,
         last_checked
       ) VALUES (
-        $1, $2, true, true, false, false, 'Pending', null, NOW(), NOW(), NOW(), NOW()
+        $1, $2, false, true, false, false, 'Pending', null, NOW(), NOW(), NULL, NOW()
       ) RETURNING id
     `, [username, process.env.ENVIRONMENT || 'production']);
     

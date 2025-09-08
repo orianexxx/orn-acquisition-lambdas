@@ -15,8 +15,6 @@ const MAX_COMMENTS_PER_VIDEO = Number(process.env.MAX_COMMENTS_PER_VIDEO || 1000
 const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 15);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true' && process.env.NODE_ENV !== 'test';
 
-// Cache the working endpoint to avoid discovery on every call
-let workingEndpoint: string | null = null;
 
 // Database pool (Aurora Postgres)
 const pool = new Pool({
@@ -137,7 +135,7 @@ async function fetchAllComments(videoData: VideoMetadata, code: string): Promise
       console.log(`📄 Collected ${commentData.comments.length} comments (total: ${allComments.length})`);
       
       // Check if we have a cursor for next page
-      cursor = commentData.next_cursor || commentData.nextCursor || commentData.page_id;
+      cursor = commentData.next_cursor || commentData.nextCursor || commentData.page_id || commentData.max_id;
       
       if (!cursor) {
         console.log(`📄 No pagination cursor found, ending pagination for ${code}`);
@@ -162,69 +160,64 @@ async function fetchAllComments(videoData: VideoMetadata, code: string): Promise
   return allComments;
 }
 
-// Try different comment API endpoints
+// Fetch comments from Hiker API using the working endpoint
 async function tryCommentEndpoints(videoData: VideoMetadata, code: string, cursor?: string): Promise<any> {
-  const mediaId = videoData.media.pk || (videoData.media as any).id;
-  
-  // Use the correct /v2/media/comments endpoint with proper parameters
+  const mediaPk  = String(videoData.media.pk);
+  const userPk   = String(videoData.media.user?.pk || '');
+  const compositeId = (videoData.media as any).id || (userPk ? `${mediaPk}_${userPk}` : mediaPk);
+
+  // Use the working endpoint with both id and media_id parameters
   const endpoint = '/v2/media/comments';
+  const params: any = { 
+    id: compositeId, 
+    media_id: compositeId 
+  };
+  
+  // Add pagination cursor if provided
+  if (cursor) {
+    params.page_id = cursor;
+    params.max_id = cursor;
+  }
   
   try {
-    // Build parameters according to the API documentation
-    const params: any = {
-      id: mediaId
-    };
+    console.log(`🔍 Fetching comments from ${endpoint} with params:`, params);
     
-    // Add pagination cursor if provided
-    if (cursor) {
-      params.page_id = cursor;
-    }
+    const response = await hikerApiClient.get(endpoint, { params, timeout: 10_000 });
     
-    console.log(`🔍 Trying comment endpoint: ${endpoint} with params:`, params);
-    const response = await hikerApiClient.get(endpoint, { params });
-    
-    // Check for the documented response structure
-    if (response.data && response.data.response) {
-      const comments = response.data.response.items || response.data.response.comments || [];
-      const nextPageId = response.data.next_page_id;
-      
-      if (Array.isArray(comments)) {
-        console.log(`✅ Comments endpoint working: ${endpoint} - found ${comments.length} comments`);
-        return {
-          comments: comments,
-          next_cursor: nextPageId,
-          has_more: !!nextPageId
-        };
-      }
-    }
-    
-    // Fallback: check for other possible response structures
-    const comments = response.data.comments || response.data.data || response.data.items || response.data.edges;
-    if (comments && Array.isArray(comments)) {
-      console.log(`✅ Comments endpoint working (fallback): ${endpoint} - found ${comments.length} comments`);
+    // Parse response data
+    const d = response.data || {};
+    const resp = d.response || d;
+    const comments = resp.items || resp.comments || d.comments || d.data || d.items || d.edges || [];
+    const next = d.next_cursor || d.next_page_id || resp.next_page_id || d.page_id || d.max_id || resp.next_max_id || null;
+
+    if (Array.isArray(comments)) {
+      console.log(`✅ Found ${comments.length} comments for ${code}`);
       return {
-        comments: comments,
-        next_cursor: response.data.next_cursor || response.data.next_page_id || response.data.page_id,
-        has_more: response.data.has_more || response.data.hasMore || !!response.data.next_page_id
+        comments,
+        next_cursor: next ?? null,
+        has_more: Boolean(next),
       };
     }
-    
-    console.log(`⚠️ No comments found in response for ${code}`);
-    return {
-      comments: [],
-      next_cursor: null,
-      has_more: false
-    };
+
+    console.log(`⚠️ No comments found for ${code}`);
+    return { comments: [], next_cursor: null, has_more: false };
     
   } catch (error: any) {
-    if (error.response?.status === 422) {
-      console.log(`⚠️ 422 error for ${endpoint}: API validation error - ${error.response?.data?.detail || error.message}`);
-    } else if (error.response?.status === 404) {
-      console.log(`⚠️ 404 error for ${endpoint}: Media not found or no comments available`);
+    const status = error.response?.status;
+    if (status === 404) {
+      console.log(`⚠️ 404 for ${code}: Comments not accessible or media not found`);
+    } else if (status === 422) {
+      console.log(`⚠️ 422 for ${code}: API validation error`);
+    } else if (status === 403) {
+      console.log(`⚠️ 403 for ${code}: Access forbidden`);
+    } else if (status === 401) {
+      console.log(`⚠️ 401 for ${code}: Authentication failed`);
+    } else if (error.code === 'ECONNABORTED') {
+      console.log(`⚠️ Timeout for ${code}`);
     } else {
-      console.error(`❌ Comment endpoint ${endpoint} failed:`, error.message);
+      console.log(`⚠️ Error for ${code} (${status || 'unknown'}): ${error.message}`);
     }
-    return null;
+    return { comments: [], next_cursor: null, has_more: false };
   }
 }
 
@@ -235,12 +228,15 @@ async function storeVideoComments(videoData: VideoMetadata, code: string): Promi
     
     // First, try to get comments from the media response (initial batch)
     let initialComments = videoData.media.comments || [];
+    console.log(`📄 Found ${initialComments.length} initial comments in video metadata`);
     
     // Then fetch all comments using pagination
     let allComments: any[] = [];
+    let paginationSuccess = false;
     
     try {
       allComments = await fetchAllComments(videoData, code);
+      paginationSuccess = allComments.length > 0;
     } catch (paginationError: any) {
       console.log(`⚠️ Pagination failed for ${code}, falling back to initial comments:`, paginationError.message);
       allComments = initialComments;
@@ -252,12 +248,20 @@ async function storeVideoComments(videoData: VideoMetadata, code: string): Promi
       allComments = initialComments;
     }
     
+    // If we have no comments at all, check if this might be expected
     if (!allComments || allComments.length === 0) {
-      console.log(`📄 No comments to store for ${code}`);
+      // Check if the video has a comment count that suggests comments should exist
+      const expectedCommentCount = videoData.media.comment_count || 0;
+      if (expectedCommentCount > 0) {
+        console.log(`⚠️ No comments found for ${code} but video shows ${expectedCommentCount} comments - API may not support comment access`);
+      } else {
+        console.log(`📄 No comments to store for ${code} (video has no comments)`);
+      }
       return null;
     }
     
-    console.log(`📄 Storing ${allComments.length} comments for ${code} (${allComments.length > initialComments.length ? 'with pagination' : 'initial batch'})`);
+    const source = paginationSuccess && allComments.length > initialComments.length ? 'pagination' : 'initial batch';
+    console.log(`📄 Storing ${allComments.length} comments for ${code} (${source})`);
     
     // Generate S3 key for comments
     const s3Key = `instagram/${code}/comments.json`;
@@ -271,8 +275,10 @@ async function storeVideoComments(videoData: VideoMetadata, code: string): Promi
       type: 'video-comments',
       code: code,
       commentCount: allComments.length,
-      paginationUsed: allComments.length > initialComments.length,
-      initialCommentCount: initialComments.length
+      paginationUsed: paginationSuccess && allComments.length > initialComments.length,
+      initialCommentCount: initialComments.length,
+      expectedCommentCount: videoData.media.comment_count || 0,
+      paginationSuccess: paginationSuccess
     };
     
     // Upload comments to S3
@@ -374,34 +380,9 @@ async function getVideoMetadata(code: string): Promise<VideoMetadata | undefined
     return undefined;
   }
   
-  // If we already found a working endpoint, use it directly
-  if (workingEndpoint) {
-    return await tryEndpoint(workingEndpoint, code);
-  }
-  
-  // Try multiple possible endpoints to find the working one
-  const possibleEndpoints = [
-    '/v2/media/info/by/code',  // Primary endpoint - Returns 200 for found posts and 404 for unavailable
-    '/v2/media/by/code',       // Deprecated but might work as fallback
-  ];
-  
-  for (const endpoint of possibleEndpoints) {
-    console.log(`🔍 Trying endpoint: ${endpoint}`);
-    
-    const result = await tryEndpoint(endpoint, code);
-    if (result) {
-      workingEndpoint = endpoint; // Cache the working endpoint
-      console.log(`✅ Working endpoint found and cached: ${endpoint}`);
-      return result;
-    }
-    
-    // For these specific endpoints, we don't need to try path parameter variations
-    // since they already include the proper path structure
-  }
-  
-  // If we get here, none of the endpoints worked
-  console.error(`❌ No working endpoint found for video ${code}`);
-  return undefined;
+  // Use the working endpoint directly
+  const endpoint = '/v2/media/info/by/code';
+  return await tryEndpoint(endpoint, code);
 }
 
 // Helper function to try a specific endpoint

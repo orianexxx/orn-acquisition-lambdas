@@ -115,7 +115,8 @@ async function handleApiError(error: AxiosError, op: string): Promise<boolean> {
 }
 
 // Fetch all comments for a reel with pagination
-async function fetchAllComments(code: string, mediaId?: string): Promise<any[]> {
+async function fetchAllComments(reelData: Reel): Promise<any[]> {
+  const code = reelData.media.code;
   let allComments: any[] = [];
   let cursor = null;
   let page = 1;
@@ -130,7 +131,7 @@ async function fetchAllComments(code: string, mediaId?: string): Promise<any[]> 
       console.log(`📄 Fetching comments page ${page} for ${code}`);
       
       // Try different comment endpoints  
-      const commentData = await tryCommentEndpoints(code, cursor, mediaId);
+      const commentData = await tryCommentEndpoints(reelData, cursor);
       
       if (!commentData || !commentData.comments || commentData.comments.length === 0) {
         console.log(`📄 No more comments found for ${code} at page ${page}`);
@@ -141,7 +142,7 @@ async function fetchAllComments(code: string, mediaId?: string): Promise<any[]> 
       console.log(`📄 Collected ${commentData.comments.length} comments (total: ${allComments.length})`);
       
       // Check if we have a cursor for next page
-      cursor = commentData.next_cursor || commentData.nextCursor || commentData.page_id;
+      cursor = commentData.next_cursor || commentData.nextCursor || commentData.page_id || commentData.max_id;
       
       if (!cursor) {
         console.log(`📄 No pagination cursor found, ending pagination for ${code}`);
@@ -166,97 +167,66 @@ async function fetchAllComments(code: string, mediaId?: string): Promise<any[]> 
   return allComments;
 }
 
-// Try different comment API endpoints
-async function tryCommentEndpoints(code: string, cursor?: string, mediaId?: string): Promise<any> {
-  // Try multiple endpoint and parameter combinations
-  const endpointConfigs = [
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        media_id: mediaId || code,
-        ...(cursor && { cursor }),
-        count: COMMENTS_PER_PAGE
-      })
-    },
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        pk: mediaId || code,
-        ...(cursor && { cursor }),
-        count: COMMENTS_PER_PAGE
-      })
-    },
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        id: mediaId || code,
-        ...(cursor && { cursor }),
-        count: COMMENTS_PER_PAGE
-      })
-    },
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        code: code,
-        ...(cursor && { page_id: cursor }),
-        count: COMMENTS_PER_PAGE
-      })
-    },
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        shortcode: code,
-        ...(cursor && { cursor }),
-        limit: COMMENTS_PER_PAGE
-      })
-    },
-    // Try without count parameter for endpoints that might not require it
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        media_id: mediaId || code,
-        ...(cursor && { cursor })
-      })
-    },
-    {
-      endpoint: '/v2/media/comments',
-      params: (code: string, cursor?: string) => ({
-        code: code,
-        ...(cursor && { page_id: cursor })
-      })
-    }
-  ];
+// Fetch comments from Hiker API using the working endpoint
+async function tryCommentEndpoints(reelData: Reel, cursor?: string): Promise<any> {
+  const code = reelData.media.code;
+  const mediaPk = String(reelData.media.pk);
+  const userPk = String(reelData.media.user?.pk || '');
+  const compositeId = (reelData.media as any).id || (userPk ? `${mediaPk}_${userPk}` : mediaPk);
   
-  for (const config of endpointConfigs) {
-    try {
-      const params = config.params(code, cursor);
-      
-      console.log(`🔍 Trying comment endpoint: ${config.endpoint} with params:`, JSON.stringify(params));
-      const response = await hikerApiClient.get(config.endpoint, { params });
-      
-      if (response.data && (response.data.comments || response.data.data || response.data.items)) {
-        console.log(`✅ Comments endpoint working: ${config.endpoint} with params:`, JSON.stringify(params));
-        return {
-          comments: response.data.comments || response.data.data || response.data.items,
-          next_cursor: response.data.next_cursor || response.data.nextCursor || response.data.page_id,
-          has_more: response.data.has_more || response.data.hasMore
-        };
-      }
-      
-    } catch (error: any) {
-      const is404 = await handleApiError(error as AxiosError, `tryCommentEndpoint(${config.endpoint})`);
-      if (!is404) {
-        console.error(`❌ Comment endpoint ${config.endpoint} failed:`, error.message);
-        if (error.response?.status === 422) {
-          console.error(`422 Error details:`, error.response?.data);
-        }
-      }
-      continue;
-    }
+  // Use the working endpoint with both id and media_id parameters
+  const endpoint = '/v2/media/comments';
+  const params: any = { 
+    id: compositeId, 
+    media_id: compositeId 
+  };
+  
+  // Add pagination cursor if provided
+  if (cursor) {
+    params.page_id = cursor;
+    params.max_id = cursor;
   }
   
-  console.log(`⚠️ No working comment endpoints found for ${code}`);
-  return null;
+  try {
+    console.log(`🔍 Fetching comments from ${endpoint} with params:`, params);
+    
+    const response = await hikerApiClient.get(endpoint, { params, timeout: 10_000 });
+    
+    // Parse response data
+    const d = response.data || {};
+    const resp = d.response || d;
+    const comments = resp.items || resp.comments || d.comments || d.data || d.items || d.edges || [];
+    const next = d.next_cursor || d.next_page_id || resp.next_page_id || d.page_id || d.max_id || resp.next_max_id || null;
+
+    if (Array.isArray(comments)) {
+      console.log(`✅ Found ${comments.length} comments for ${code}`);
+      return {
+        comments,
+        next_cursor: next ?? null,
+        has_more: Boolean(next),
+      };
+    }
+
+    console.log(`⚠️ No comments found for ${code}`);
+    return { comments: [], next_cursor: null, has_more: false };
+    
+  } catch (error: any) {
+    const status = error.response?.status;
+    if (status === 404) {
+      console.log(`⚠️ 404 for ${code}: Comments not accessible or media not found`);
+    } else if (status === 422) {
+      console.log(`⚠️ 422 for ${code}: API validation error`);
+    } else if (status === 403) {
+      console.log(`⚠️ 403 for ${code}: Access forbidden`);
+    } else if (status === 401) {
+      console.log(`⚠️ 401 for ${code}: Authentication failed`);
+    } else if (error.code === 'ECONNABORTED') {
+      console.log(`⚠️ Timeout for ${code}`);
+    } else {
+      console.log(`⚠️ Error for ${code} (${status || 'unknown'}): ${error.message}`);
+    }
+    return { comments: [], next_cursor: null, has_more: false };
+  }
 }
 
 // Store full Hiker API collection response as metadata in S3
@@ -326,7 +296,7 @@ async function storeReelComments(reelData: Reel, username: string): Promise<stri
     let allComments: any[] = [];
     
     try {
-      allComments = await fetchAllComments(code, reelData.media.pk);
+      allComments = await fetchAllComments(reelData);
     } catch (paginationError: any) {
       console.log(`⚠️ Pagination failed for ${code}, falling back to initial comments:`, paginationError.message);
       allComments = initialComments;
