@@ -178,8 +178,8 @@ The Lambda updates/creates records with these fields:
 
 **Processing Flags:**
 
-- `is_downloaded`: Download status flag (preserved)
-- `is_watched`: Watch status flag (preserved)
+- `is_downloaded`: Download status flag (true if video successfully uploaded to S3)
+- `is_watched`: Watch status flag (default: true)
 - `is_monitored`: Whether this content is from monitored profiles (default: false)
 - `is_extracted`: Content extraction status (default: false)
 - `is_removed`: Content removal status (default: false)

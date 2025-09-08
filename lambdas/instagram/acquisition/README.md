@@ -187,8 +187,8 @@ DEBUG_HIKER=false              # API response inspection mode
 
 **Processing Flags:**
 
-- `is_downloaded`: Download status flag
-- `is_watched`: Watch status flag
+- `is_downloaded`: Download status flag (true if video successfully uploaded to S3)
+- `is_watched`: Watch status flag (true when content has been processed)
 - `is_monitored`: Whether this content is from monitored profiles (default: false)
 - `is_extracted`: Content extraction status (default: false)
 - `is_removed`: Content removal status (default: false)

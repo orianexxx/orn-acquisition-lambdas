@@ -556,7 +556,7 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
   // If this is a new record, set initial flags
   if (!exists) {
     record.is_downloaded = false;
-    record.is_watched = false;
+    record.is_watched = true; // Content has been processed/viewed
     record.video_url = null;
   }
 
