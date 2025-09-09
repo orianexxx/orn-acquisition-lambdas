@@ -49,12 +49,31 @@ function backoffWithJitter(baseMs: number, attempt: number, maxMs = 5000): numbe
   return exp + jitter;
 }
 
+// Parse Retry-After header into milliseconds (supports seconds or HTTP-date)
+function parseRetryAfterMs(retryAfter: any): number | undefined {
+  if (!retryAfter) return undefined;
+  const s = String(retryAfter).trim();
+  if (/^\d+$/.test(s)) {
+    const sec = Number(s);
+    if (isFinite(sec) && sec >= 0) return sec * 1000;
+    return undefined;
+  }
+  const date = Date.parse(s);
+  if (!isNaN(date)) {
+    const ms = date - Date.now();
+    return ms > 0 ? ms : undefined;
+  }
+  return undefined;
+}
+
 // Transient error to propagate retryable conditions (e.g., 429)
 class TransientError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  waitMs?: number;
+  constructor(message: string, status?: number, waitMs?: number) {
     super(message);
     this.status = status;
+    this.waitMs = waitMs;
     this.name = 'TransientError';
   }
 }
@@ -237,9 +256,11 @@ async function tryCommentEndpoints(reelData: Reel, cursor?: string): Promise<any
       return { comments: [], next_cursor: null, has_more: false };
     } catch (error: any) {
       const status = error.response?.status;
-      if (status === 429) {
-        const wait = backoffWithJitter(500, attempt, 8000);
-        console.warn(`Rate limit while fetching comments for ${code} (attempt ${attempt}/${RETRIES}) - waiting ${wait}ms`);
+if (status === 429) {
+        const ra = error.response?.headers?.['retry-after'];
+        const raMs = parseRetryAfterMs(ra);
+        const wait = Math.max(raMs ?? 0, backoffWithJitter(750, attempt, 30000));
+        console.warn(`Rate limit while fetching comments for ${code} (attempt ${attempt}/${RETRIES}) - waiting ${wait}ms (retry-after=${ra ?? 'n/a'})`);
         await sleep(wait);
         continue;
       }
@@ -471,11 +492,18 @@ async function getUserClips(userId: string, pageId?: string): Promise<HikerApiRe
   } catch (err: any) {
     const axiosErr = err as AxiosError;
     const status = axiosErr?.response?.status;
-    const is404 = await handleApiError(axiosErr, 'getUserClips');
+    const op = `getUserClips userId=${userId} pageId=${pageId || 'first'}`;
+    const is404 = await handleApiError(axiosErr, op);
     if (is404) return { response: { items: [] } };
     if (status === 429) {
-      // Bubble up a retryable signal so SQS partial batch failure can retry this record later
-      throw new TransientError('rate_limited_429', 429);
+      const ra = (axiosErr.response as any)?.headers?.['retry-after'];
+      const raMs = parseRetryAfterMs(ra);
+      // Bubble up a retryable signal including suggested wait from Retry-After if present
+      throw new TransientError('rate_limited_429', 429, raMs);
+    }
+    if ((err as any)?.code === 'ECONNABORTED') {
+      // Timeout - let caller backoff and retry
+      throw new TransientError('timeout', 408);
     }
     throw new Error('Hiker API Error: getUserClips failed');
   }
@@ -690,17 +718,20 @@ await Promise.all([
   };
 
   // Skip long videos
-  if (video_duration > MAX_VIDEO_DURATION) {
-    let err = await tryUpsert(record, code);
-    if (err instanceof Error && (err as any).code === '42703') {
-      const m = (err as any).message.match(/column "(\w+)"/i);
+if (video_duration > MAX_VIDEO_DURATION) {
+    let result = await tryUpsert(record, code);
+    if (result instanceof Error && (result as any).code === '42703') {
+      const m = (result as any).message.match(/column "(\w+)"/i);
       if (m) {
         delete record[m[1]];
-        err = await tryUpsert(record, code);
+        result = await tryUpsert(record, code);
       }
     }
-    if (err) console.error(`Upsert skip-long error for ${code}:`, err);
-    else console.log(`⏭️ Skipped ${code} (${video_duration}s)`);
+    if (result instanceof Error) {
+      console.error(`Upsert skip-long error for ${code}:`, result);
+    } else {
+      console.log(`⏭️ Skipped ${code} (${video_duration}s) - ${result}`);
+    }
     return;
   }
 
@@ -808,7 +839,7 @@ async function fetchAndProcessReels(userId: string, cutoff: Date): Promise<{ cou
   while (true) {
     let data: HikerApiResponse|undefined;
     let success = false;
-    for (let attempt=1; attempt<=RETRIES; attempt++) {
+for (let attempt=1; attempt<=RETRIES; attempt++) {
       try {
         data = await getUserClips(userId, next);
         await sleep(HIKER_REQUEST_DELAY_MS);
@@ -816,13 +847,18 @@ async function fetchAndProcessReels(userId: string, cutoff: Date): Promise<{ cou
       } catch (e: any) {
         if (e instanceof TransientError && e.status === 429) {
           saw429 = true;
-          const wait = backoffWithJitter(500, attempt, 8000);
-          console.warn(`Rate limit while fetching clips for user ${userId} (attempt ${attempt}/${RETRIES}) - waiting ${wait}ms`);
+          const wait = Math.max(e.waitMs ?? 0, backoffWithJitter(1000, attempt, 30000));
+          console.warn(`Rate limit while fetching clips for user=${userId} page=${next || 'first'} attempt=${attempt}/${RETRIES} - waiting ${wait}ms`);
+          await sleep(wait);
+          continue;
+        } else if (e instanceof TransientError && e.message === 'timeout') {
+          const wait = backoffWithJitter(800, attempt, 15000);
+          console.warn(`Timeout fetching clips for user=${userId} page=${next || 'first'} attempt=${attempt}/${RETRIES} - waiting ${wait}ms`);
           await sleep(wait);
           continue;
         }
       }
-      const wait = backoffWithJitter(300, attempt, 5000);
+      const wait = backoffWithJitter(400, attempt, 10000);
       await sleep(wait);
     }
     if (!success || !data?.response.items) break;
@@ -868,8 +904,10 @@ export const handler = async (event: any): Promise<any> => {
           }
 
           const cutoff = calculateCutoffDate(lastFetched);
-          const res = await fetchAndProcessReels(userId, cutoff);
-          await updateUserLastFetched(username);
+const res = await fetchAndProcessReels(userId, cutoff);
+          if (!res.rateLimited) {
+            await updateUserLastFetched(username);
+          }
           if (res.rateLimited) {
             // Signal retry for this record only
             batchItemFailures.push({ itemIdentifier: msgId });
@@ -901,10 +939,12 @@ export const handler = async (event: any): Promise<any> => {
     }
 
     const cutoff = calculateCutoffDate(lastFetched);
-    const res = await fetchAndProcessReels(userId, cutoff);
-    await updateUserLastFetched(username);
+const res = await fetchAndProcessReels(userId, cutoff);
+    if (!res.rateLimited) {
+      await updateUserLastFetched(username);
+    }
 
-    return { statusCode: 200, body: JSON.stringify({ message: `Collected ${res.count} reels for ${username}`, count: res.count }) };
+    return { statusCode: 200, body: JSON.stringify({ message: `Collected ${res.count} reels for ${username}`, count: res.count, rateLimited: res.rateLimited }) };
   } catch (e) {
     console.error('Handler error:', e);
     return { statusCode: 500, body: JSON.stringify({ error: (e as Error).message }) };
