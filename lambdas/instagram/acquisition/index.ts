@@ -16,8 +16,9 @@ const MAX_VIDEO_DURATION     = Number(process.env.MAX_VIDEO_DURATION     || 300)
 const VIDEO_QUALITY          = Number(process.env.VIDEO_QUALITY          || 720);  // px width
 const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 2);
 const MAX_COMMENTS_PER_VIDEO = Number(process.env.MAX_COMMENTS_PER_VIDEO || 1000);
-const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 50);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true';
+const REFRESH_COOLDOWN_MIN   = Number(process.env.REFRESH_COOLDOWN_MINUTES || 60);
+const COMMENTS_ENABLED       = process.env.DISABLE_COMMENTS?.toLowerCase() !== 'true';
 
 // Using chunk-based concurrency control with PROCESSING_CONCURRENCY limit
 
@@ -31,6 +32,9 @@ const pool = new Pool({
   ssl: {
     rejectUnauthorized: false, // AWS RDS requires SSL but uses self-signed certs
   },
+  max: 20,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 2000,
 });
 
 // Sleep helper
@@ -137,6 +141,7 @@ async function handleApiError(error: AxiosError, op: string): Promise<boolean> {
 
 // Fetch all comments for a reel with pagination
 async function fetchAllComments(reelData: Reel): Promise<any[]> {
+  if (!COMMENTS_ENABLED) return [];
   const code = reelData.media.code;
   let allComments: any[] = [];
   let cursor = null;
@@ -190,6 +195,7 @@ async function fetchAllComments(reelData: Reel): Promise<any[]> {
 
 // Fetch comments from Hiker API using the working endpoint
 async function tryCommentEndpoints(reelData: Reel, cursor?: string): Promise<any> {
+  if (!COMMENTS_ENABLED) return { comments: [], next_cursor: null, has_more: false };
   const code = reelData.media.code;
   const mediaPk = String(reelData.media.pk);
   const userPk = String(reelData.media.user?.pk || '');
@@ -197,57 +203,68 @@ async function tryCommentEndpoints(reelData: Reel, cursor?: string): Promise<any
   
   // Use the working endpoint with both id and media_id parameters
   const endpoint = '/v2/media/comments';
-  const params: any = { 
+  const baseParams: any = { 
     id: compositeId, 
     media_id: compositeId 
   };
   
   // Add pagination cursor if provided
   if (cursor) {
-    params.page_id = cursor;
-    params.max_id = cursor;
+    baseParams.page_id = cursor;
+    baseParams.max_id = cursor;
   }
   
-  try {
-    console.log(`🔍 Fetching comments from ${endpoint} with params:`, params);
-    
-    const response = await hikerApiClient.get(endpoint, { params, timeout: 10_000 });
-    
-    // Parse response data
-    const d = response.data || {};
-    const resp = d.response || d;
-    const comments = resp.items || resp.comments || d.comments || d.data || d.items || d.edges || [];
-    const next = d.next_cursor || d.next_page_id || resp.next_page_id || d.page_id || d.max_id || resp.next_max_id || null;
+  for (let attempt = 1; attempt <= RETRIES; attempt++) {
+    const params = { ...baseParams };
+    try {
+      console.log(`🔍 Fetching comments from ${endpoint} with params:`, params);
+      const response = await hikerApiClient.get(endpoint, { params, timeout: 10_000 });
+      const d = response.data || {};
+      const resp = d.response || d;
+      const comments = resp.items || resp.comments || d.comments || d.data || d.items || d.edges || [];
+      const next = d.next_cursor || d.next_page_id || resp.next_page_id || d.page_id || d.max_id || resp.next_max_id || null;
 
-    if (Array.isArray(comments)) {
-      console.log(`✅ Found ${comments.length} comments for ${code}`);
-      return {
-        comments,
-        next_cursor: next ?? null,
-        has_more: Boolean(next),
-      };
-    }
+      if (Array.isArray(comments)) {
+        console.log(`✅ Found ${comments.length} comments for ${code}`);
+        return {
+          comments,
+          next_cursor: next ?? null,
+          has_more: Boolean(next),
+        };
+      }
 
-    console.log(`⚠️ No comments found for ${code}`);
-    return { comments: [], next_cursor: null, has_more: false };
-    
-  } catch (error: any) {
-    const status = error.response?.status;
-    if (status === 404) {
-      console.log(`⚠️ 404 for ${code}: Comments not accessible or media not found`);
-    } else if (status === 422) {
-      console.log(`⚠️ 422 for ${code}: API validation error`);
-    } else if (status === 403) {
-      console.log(`⚠️ 403 for ${code}: Access forbidden`);
-    } else if (status === 401) {
-      console.log(`⚠️ 401 for ${code}: Authentication failed`);
-    } else if (error.code === 'ECONNABORTED') {
-      console.log(`⚠️ Timeout for ${code}`);
-    } else {
-      console.log(`⚠️ Error for ${code} (${status || 'unknown'}): ${error.message}`);
+      console.log(`⚠️ No comments found for ${code}`);
+      return { comments: [], next_cursor: null, has_more: false };
+    } catch (error: any) {
+      const status = error.response?.status;
+      if (status === 429) {
+        const wait = backoffWithJitter(500, attempt, 8000);
+        console.warn(`Rate limit while fetching comments for ${code} (attempt ${attempt}/${RETRIES}) - waiting ${wait}ms`);
+        await sleep(wait);
+        continue;
+      }
+      if (status === 404) {
+        console.log(`⚠️ 404 for ${code}: Comments not accessible or media not found`);
+        break;
+      } else if (status === 422) {
+        console.log(`⚠️ 422 for ${code}: API validation error`);
+        break;
+      } else if (status === 403) {
+        console.log(`⚠️ 403 for ${code}: Access forbidden`);
+        break;
+      } else if (status === 401) {
+        console.log(`⚠️ 401 for ${code}: Authentication failed`);
+        break;
+      } else if (error.code === 'ECONNABORTED') {
+        console.log(`⚠️ Timeout for ${code}`);
+      } else {
+        console.log(`⚠️ Error for ${code} (${status || 'unknown'}): ${error.message}`);
+      }
+      const wait = backoffWithJitter(300, attempt, 5000);
+      await sleep(wait);
     }
-    return { comments: [], next_cursor: null, has_more: false };
   }
+  return { comments: [], next_cursor: null, has_more: false };
 }
 
 // Store full Hiker API collection response as metadata in S3
@@ -487,29 +504,57 @@ async function uploadThumbnailToS3(url: string, code: string): Promise<string | 
 }
 
 // Helper to attempt upsert and return error if any
-async function tryUpsert(record: any, code: string): Promise<any> {
-  const columns = Object.keys(record);
-  const values = columns.map(key => record[key]);
-  const params = columns.map((_, i) => `$${i + 1}`);
-  const updates = columns
-    .filter(col => col !== 'media_id')
-    .map(col => `"${col}" = EXCLUDED."${col}"`)
-    .join(', ');
+async function tryUpsert(record: any, code: string): Promise<'inserted' | 'updated' | Error> {
+  const cols = Object.keys(record);
+  const setCols = cols.filter(c => c !== 'media_id');
 
-  const sql = `INSERT INTO insta_content (${columns.map(c => `"${c}"`).join(', ')}) VALUES (${params.join(', ')}) ON CONFLICT ("media_id") DO UPDATE SET ${updates}`;
+  // Build UPDATE first
+  const updParams = setCols.map((_, i) => `$${i + 1}`).join(', ');
+  const updSet = setCols.map((c, i) => `"${c}"=${updParams.split(', ')[i]}`).join(', ');
+  const updValues = setCols.map(k => record[k]);
+  const updSql = `UPDATE insta_content SET ${updSet} WHERE "media_id" = $${setCols.length + 1}`;
 
   try {
-    await pool.query(sql, values);
-    return null;
+    const updRes = await pool.query(updSql, [...updValues, record.media_id]);
+    if (updRes.rowCount && updRes.rowCount > 0) return 'updated';
+  } catch (e) {
+    // fall back to insert path on update error
+  }
+
+  // INSERT path
+  const insParams = cols.map((_, i) => `$${i + 1}`).join(', ');
+  const insSql = `INSERT INTO insta_content (${cols.map(c => `"${c}"`).join(', ')}) VALUES (${insParams}) ON CONFLICT ("media_id") DO NOTHING`;
+  try {
+    const insRes = await pool.query(insSql, cols.map(k => record[k]));
+    if (insRes.rowCount && insRes.rowCount > 0) return 'inserted';
   } catch (err: any) {
     return err;
   }
+
+  // If insert did nothing due to race, assume updated
+  return 'updated';
 }
 
 // Save or upsert a reel with duration & download logic
 async function saveReel(reelData: Reel): Promise<void> {
   const m = reelData.media;
   if (!m) return;
+
+  // Cooldown skip for already-refreshed media to avoid heavy work
+  try {
+    const existing = await pool.query('SELECT last_refreshed_at, is_downloaded, image_url, video_url FROM insta_content WHERE media_id = $1', [String(m.pk)]);
+    if (existing.rowCount && existing.rowCount > 0) {
+      const last = existing.rows[0].last_refreshed_at ? new Date(existing.rows[0].last_refreshed_at) : null;
+      const cutoff = new Date(Date.now() - REFRESH_COOLDOWN_MIN * 60 * 1000);
+      if (last && last > cutoff) {
+        await pool.query('UPDATE insta_content SET is_watched = true, last_refreshed_at = NOW(), updated_at = NOW() WHERE media_id = $1', [String(m.pk)]);
+        console.log(`⏭️ Skipped refresh for ${m.code} (within cooldown ${REFRESH_COOLDOWN_MIN}m)`);
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn(`Cooldown pre-check failed for ${m.code}:`, (e as any)?.message || e);
+  }
 
   const {
     pk: media_id,
@@ -571,9 +616,9 @@ async function saveReel(reelData: Reel): Promise<void> {
 
   // Store full Hiker API reel response as metadata (excluding comments)
   // and store comments separately using the monitored username
-  await Promise.all([
+await Promise.all([
     storeReelMetadata(reelData, actualUsername),
-    storeReelComments(reelData, actualUsername)
+    ...(COMMENTS_ENABLED ? [storeReelComments(reelData, actualUsername)] : [])
   ]);
 
   // Choose nearest quality
@@ -647,8 +692,8 @@ async function saveReel(reelData: Reel): Promise<void> {
   // Skip long videos
   if (video_duration > MAX_VIDEO_DURATION) {
     let err = await tryUpsert(record, code);
-    if (err?.code === '42703') {
-      const m = err.message.match(/column "(\w+)"/i);
+    if (err instanceof Error && (err as any).code === '42703') {
+      const m = (err as any).message.match(/column "(\w+)"/i);
       if (m) {
         delete record[m[1]];
         err = await tryUpsert(record, code);
@@ -681,18 +726,26 @@ async function saveReel(reelData: Reel): Promise<void> {
   }
 
   // Upsert final record
-  let err = await tryUpsert(record, code);
-  if (err?.code === '42703') {
-    const m = err.message.match(/column "(\w+)"/i);
-    if (m) {
-      console.warn(`⚠️ Column ${m[1]} missing, dropping it and retrying…`);
-      delete record[m[1]];
-      err = await tryUpsert(record, code);
-      if (!err) console.log(`🆕 Upserted ${code} (after dropping ${m[1]})`);
+  const res = await tryUpsert(record, code);
+  if (res instanceof Error) {
+    if ((res as any)?.code === '42703') {
+      const m = (res as any).message.match(/column "(\w+)"/i);
+      if (m) {
+        console.warn(`⚠️ Column ${m[1]} missing, dropping it and retrying…`);
+        delete (record as any)[m[1]];
+        const retry = await tryUpsert(record, code);
+        if (retry instanceof Error) {
+          console.error(`❌ Upsert error for ${code}:`, retry);
+        } else {
+          console.log(`${retry === 'inserted' ? '🆕 Inserted' : '♻️ Updated'} ${code} (after dropping ${m[1]})`);
+        }
+        return;
+      }
     }
+    console.error(`❌ Upsert error for ${code}:`, res);
+  } else {
+    console.log(`${res === 'inserted' ? '🆕 Inserted' : '♻️ Updated'} ${code}`);
   }
-  if (err) console.error(`❌ Upsert error for ${code}:`, err);
-  else console.log(`🆕 Saved ${code}`);
 }
 
 // Validate event shape
