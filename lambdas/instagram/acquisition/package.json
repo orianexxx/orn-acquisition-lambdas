@@ -1,7 +1,7 @@
 {
-  "name": "instagram-content-collector-lambda",
+  "name": "orn-instagram-acquisition",
   "version": "1.0.0",
-  "description": "AWS Lambda function to collect Instagram content",
+  "description": "AWS Lambda function to collect Instagram content, video.mp4, thumbnail.jpg, metadata.json and optional comments.json",
   "main": "index.js",
   "scripts": {
     "test": "bun test",

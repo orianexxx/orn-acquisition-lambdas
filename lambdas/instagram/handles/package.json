@@ -1,7 +1,7 @@
 {
-  "name": "instagram-handles-lambda",
+  "name": "orn-instagram-handles",
   "version": "1.0.0",
-  "description": "AWS Lambda function to collect Instagram profile handles",
+  "description": "AWS Lambda function to collect Instagram profile handles, store pfp.jpg and metadata.json",
   "main": "index.js",
   "scripts": {
     "test": "bun test",

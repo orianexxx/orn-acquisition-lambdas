@@ -1,7 +1,7 @@
 {
-  "name": "instagram-content-updater-lambda",
+  "name": "orn-instagram-content",
   "version": "1.0.0",
-  "description": "AWS Lambda function to update Instagram content metadata",
+  "description": "AWS Lambda function to update Instagram content metadata and comments",
   "main": "index.js",
   "scripts": {
     "test": "NODE_ENV=test bun test",
