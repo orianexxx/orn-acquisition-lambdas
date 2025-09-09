@@ -511,6 +511,47 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
     taken_at,
   } = m;
 
+  // Additional fields often present on media info payloads
+  const clipsMetadata: any = (m as any)?.clips_metadata || undefined;
+  const originalSoundInfo: any = clipsMetadata?.original_sound_info || undefined;
+  const remoteVideoUrl: string | undefined = (m as any)?.video_url;
+  const image_versions: any[] | undefined = (m as any)?.image_versions;
+  const thumbnail_url: string | undefined = (m as any)?.thumbnail_url;
+
+  // Normalize coauthor producers to usernames (DB column is text[])
+  const coauthorUsernames: string[] = Array.isArray(coauthor_producers)
+    ? coauthor_producers.map((c: any) => c?.username).filter((x: any) => typeof x === 'string')
+    : [];
+
+  // Compute audio fields with robust fallbacks (align with acquisition)
+  const audioId: string | null = (
+    music_metadata?.music_id ||
+    music_metadata?.music_canonical_id ||
+    (originalSoundInfo?.audio_asset_id != null ? String(originalSoundInfo.audio_asset_id) : undefined) ||
+    clipsMetadata?.music_canonical_id ||
+    clipsMetadata?.audio_ranking_info?.best_audio_cluster_id ||
+    null
+  );
+  const audioTitle: string | null = (
+    music_metadata?.song_name ||
+    originalSoundInfo?.original_audio_title ||
+    null
+  );
+  const audioPreviewUrl: string | null = (
+    music_metadata?.preview_url ||
+    originalSoundInfo?.progressive_download_url ||
+    null
+  );
+
+  // Compute location string (prefer name, then address, then lat,lng)
+  const locationStr: string | null = (
+    (location as any)?.name ||
+    (location as any)?.address ||
+    ((location as any)?.lat != null && (location as any)?.lng != null
+      ? `${(location as any).lat},${(location as any).lng}`
+      : null)
+  ) || null;
+
   const username = user?.username || '';
   const user_id = user?.pk;
   
@@ -522,11 +563,16 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
   // Check if video exists in database
   const exists = await checkVideoExists(code);
 
-  // Handle thumbnail
+  // Handle thumbnail (try multiple sources and keep remote URL if S3 upload fails)
   let thumbnail_s3_url: string | null = null;
-  const thumb = image_versions2?.candidates?.[0]?.url;
+  const thumb: string | undefined = (
+    image_versions2?.candidates?.[0]?.url ||
+    (Array.isArray(image_versions) ? image_versions[0]?.url : undefined) ||
+    thumbnail_url
+  );
   if (thumb) {
-    thumbnail_s3_url = await uploadThumbnailToS3(thumb, code);
+    const uploaded = await uploadThumbnailToS3(thumb, code);
+    thumbnail_s3_url = uploaded || null;
   }
 
   // Build the record with updated metadata
@@ -542,13 +588,13 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
     ig_play_count,
     reshare_count,
     favorites_count: save_count,
-    audio_id: music_metadata?.music_id || music_metadata?.music_canonical_id || null,
-    audio_title: music_metadata?.song_name || null,
-    audio_url: music_metadata?.preview_url || null,
-    location: location?.name || null,
-    coauthor_producers,
+    audio_id: audioId,
+    audio_title: audioTitle,
+    audio_url: audioPreviewUrl,
+    location: locationStr,
+    coauthor_producers: coauthorUsernames,
     duration: video_duration,
-    image_url: thumbnail_s3_url,
+    image_url: thumbnail_s3_url || thumb || null,
     updated_at: new Date().toISOString(),
   };
 
@@ -556,7 +602,8 @@ async function updateVideoMetadata(videoData: VideoMetadata): Promise<void> {
   if (!exists) {
     record.is_downloaded = false;
     record.is_watched = true; // Content has been processed/viewed
-    record.video_url = null;
+    // Use remote video URL if provided by API; otherwise, leave null to be filled by acquisition
+    record.video_url = remoteVideoUrl ?? null;
   }
 
   // Attempt upsert with error handling

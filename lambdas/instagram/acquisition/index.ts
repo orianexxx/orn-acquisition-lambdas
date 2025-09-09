@@ -603,6 +603,47 @@ async function saveReel(reelData: Reel): Promise<void> {
     taken_at,
   } = m;
 
+  // Additional fields often present on clips list payloads
+  const clipsMetadata: any = (m as any)?.clips_metadata || undefined;
+  const originalSoundInfo: any = clipsMetadata?.original_sound_info || undefined;
+  const remoteVideoUrl: string | undefined = (m as any)?.video_url;
+  const image_versions: any[] | undefined = (m as any)?.image_versions;
+  const thumbnail_url: string | undefined = (m as any)?.thumbnail_url;
+
+  // Normalize coauthor producers to usernames (DB column is text[])
+  const coauthorUsernames: string[] = Array.isArray(coauthor_producers)
+    ? coauthor_producers.map((c: any) => c?.username).filter((x: any) => typeof x === 'string')
+    : [];
+
+  // Compute audio fields with robust fallbacks
+  const audioId: string | null = (
+    music_metadata?.music_id ||
+    music_metadata?.music_canonical_id ||
+    (originalSoundInfo?.audio_asset_id != null ? String(originalSoundInfo.audio_asset_id) : undefined) ||
+    clipsMetadata?.music_canonical_id ||
+    clipsMetadata?.audio_ranking_info?.best_audio_cluster_id ||
+    null
+  );
+  const audioTitle: string | null = (
+    music_metadata?.song_name ||
+    originalSoundInfo?.original_audio_title ||
+    null
+  );
+  const audioPreviewUrl: string | null = (
+    music_metadata?.preview_url ||
+    originalSoundInfo?.progressive_download_url ||
+    null
+  );
+
+  // Compute location string (prefer name, then address, then lat,lng)
+  const locationStr: string | null = (
+    (location as any)?.name ||
+    (location as any)?.address ||
+    ((location as any)?.lat != null && (location as any)?.lng != null
+      ? `${(location as any).lat},${(location as any).lng}`
+      : null)
+  ) || null;
+
   const username = user?.username || '';
   const user_id = user?.pk;
   if (!user_id) {
@@ -649,15 +690,22 @@ await Promise.all([
     ...(COMMENTS_ENABLED ? [storeReelComments(reelData, actualUsername)] : [])
   ]);
 
-  // Choose nearest quality
-  const best = video_versions.reduce((p, c) =>
-    Math.abs(c.width - VIDEO_QUALITY) < Math.abs(p.width - VIDEO_QUALITY) ? c : p,
-    video_versions[0]
-  );
+  // Choose nearest quality (guard against empty arrays)
+  let best: { width: number; url: string } | undefined = undefined;
+  if (Array.isArray(video_versions) && video_versions.length > 0) {
+    best = video_versions.reduce((p, c) =>
+      Math.abs(c.width - VIDEO_QUALITY) < Math.abs((p?.width ?? Infinity) - VIDEO_QUALITY) ? c : p,
+      video_versions[0]
+    );
+  }
 
-  // Thumbnail
+  // Thumbnail (try multiple sources and fall back to remote URL if S3 upload fails)
   let thumbnail_s3_url: string | null = null;
-  const thumb = image_versions2?.candidates?.[0]?.url;
+  const thumb: string | undefined = (
+    image_versions2?.candidates?.[0]?.url ||
+    (Array.isArray(image_versions) ? image_versions[0]?.url : undefined) ||
+    thumbnail_url
+  );
   if (thumb) {
     try {
       thumbnail_s3_url = await uploadThumbnailToS3(thumb, code);
@@ -693,12 +741,12 @@ await Promise.all([
     ig_play_count,
     reshare_count,
     favorites_count: save_count,
-    audio_id: music_metadata?.music_id || music_metadata?.music_canonical_id || null,
-    audio_title: music_metadata?.song_name || null,
-    audio_url: music_metadata?.preview_url || null,
-    location: location?.name || null,
-    coauthor_producers,
-    image_url: thumbnail_s3_url,
+    audio_id: audioId,
+    audio_title: audioTitle,
+    audio_url: audioPreviewUrl,
+    location: locationStr,
+    coauthor_producers: coauthorUsernames,
+    image_url: thumbnail_s3_url || thumb || null,
     video_url: null as string | null,
     duration: video_duration,
     is_downloaded: false,
@@ -735,25 +783,34 @@ if (video_duration > MAX_VIDEO_DURATION) {
     return;
   }
 
-  // Download & upload video
-  try {
-    const resp = await axios.get<ArrayBuffer>(best.url, { responseType: 'arraybuffer', timeout: 60_000 });
-    const key = `instagram/${code}/video.mp4`;
-    await s3Client.send(new PutObjectCommand({
-      Bucket: S3_BUCKET,
-      Key: key,
-      Body: new Uint8Array(resp.data),
-      ContentType: 'video/mp4',
-    }));
-    record.video_url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
-    record.is_downloaded = true;
-    console.log(`✅ Uploaded video for ${code}`);
-  } catch (e: any) {
-    if (e.name === 'AccessDenied' || e.Code === 'AccessDenied') {
-      console.error(`❌ S3 Access Denied for video upload to ${code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
-    } else {
-      console.error(`❌ Video upload failed for ${code}:`, e.message);
+  // Download & upload video (with fallbacks to remote URL)
+  if (best?.url) {
+    try {
+      const resp = await axios.get<ArrayBuffer>(best.url, { responseType: 'arraybuffer', timeout: 60_000 });
+      const key = `instagram/${code}/video.mp4`;
+      await s3Client.send(new PutObjectCommand({
+        Bucket: S3_BUCKET,
+        Key: key,
+        Body: new Uint8Array(resp.data),
+        ContentType: 'video/mp4',
+      }));
+      record.video_url = `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+      record.is_downloaded = true;
+      console.log(`✅ Uploaded video for ${code}`);
+    } catch (e: any) {
+      if (e.name === 'AccessDenied' || e.Code === 'AccessDenied') {
+        console.error(`❌ S3 Access Denied for video upload to ${code}. Check IAM permissions for s3:PutObject on bucket ${S3_BUCKET}`);
+      } else {
+        console.error(`❌ Video upload failed for ${code}:`, e.message);
+      }
+      if (!record.video_url && remoteVideoUrl) {
+        record.video_url = remoteVideoUrl;
+        console.log(`➡️  Falling back to remote video URL for ${code}`);
+      }
     }
+  } else if (remoteVideoUrl) {
+    record.video_url = remoteVideoUrl;
+    console.log(`➡️  Using remote video URL for ${code} (no downloadable versions provided)`);
   }
 
   // Upsert final record
