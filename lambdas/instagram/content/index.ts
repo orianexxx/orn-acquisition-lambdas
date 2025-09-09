@@ -12,7 +12,6 @@ const S3_REGION              = process.env.AWS_S3_REGION                 || 'us-
 const HIKER_REQUEST_DELAY_MS = Number(process.env.HIKER_REQUEST_DELAY_MS || 300);
 const PROCESSING_CONCURRENCY = Number(process.env.PROCESSING_CONCURRENCY || 3);
 const MAX_COMMENTS_PER_VIDEO = Number(process.env.MAX_COMMENTS_PER_VIDEO || 1000);
-const COMMENTS_PER_PAGE      = Number(process.env.COMMENTS_PER_PAGE      || 15);
 const DEBUG_HIKER            = process.env.DEBUG_HIKER?.toLowerCase()    === 'true' && process.env.NODE_ENV !== 'test';
 
 
