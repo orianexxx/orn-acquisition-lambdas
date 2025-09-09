@@ -36,6 +36,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// Username sanitation
+// - trims whitespace
+// - strips a leading '@'
+// - strips trailing common punctuation like commas
+// - validates allowed characters [A-Za-z0-9._] and length <= 50
+function sanitizeUsername(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  let u = raw.trim();
+  if (u.startsWith('@')) u = u.slice(1);
+  // remove trailing comma and common trailing punctuation/spaces
+  u = u.replace(/[\s,;:!?]+$/g, '');
+  // basic validation for Instagram-like usernames (max length 50)
+  const re = /^[A-Za-z0-9._]{1,50}$/;
+  if (!re.test(u)) return null;
+  return u;
+}
+
 // Hiker API client
 const hikerApiClient = axios.create({
   baseURL: process.env.HIKER_API_URL,
@@ -116,6 +133,7 @@ interface ProfileProcessingResult {
   success: boolean;
   error?: string;
   profileId?: string;
+  retryable429?: boolean;
 }
 
 // Error handler for Hiker API
@@ -131,47 +149,55 @@ async function handleApiError(error: AxiosError, op: string, username: string): 
     return null;
   }
   
-  console.error(`Error during ${op} for ${username}:`, error.message);
+  const status = error.response?.status;
+  const detail = typeof error.response?.data === 'string' ? String(error.response?.data).slice(0, 200) : JSON.stringify(error.response?.data || {}, null, 0).slice(0, 200);
+  console.error(`Error during ${op} for ${username}: status=${status} message=${error.message} detail=${detail}`);
   return null;
 }
 
-// Get user profile by username from Hiker API
-async function getUserByUsername(username: string): Promise<HikerUserProfile | null> {
+// Get user profile by username from Hiker API (returns profile and whether 429 was encountered)
+async function getUserByUsername(username: string): Promise<{ profile: HikerUserProfile | null; retryable429: boolean }> {
   let lastError: AxiosError | null = null;
-  
+  let saw429 = false;
+
   for (let attempt = 1; attempt <= RETRIES; attempt++) {
     try {
       if (DEBUG_HIKER) {
         console.log(`[Attempt ${attempt}] Fetching profile for: ${username}`);
       }
-      
+
       const response = await hikerApiClient.get<HikerUserProfile>(
         `/v2/user/by/username`,
-        { 
+        {
           params: { username },
-          timeout: 30000 
+          timeout: 30000
         }
       );
-      
+
       if (attempt > 1) {
         console.log(`Successfully fetched profile for ${username} on attempt ${attempt}`);
       }
-      
-      return response.data;
+
+      return { profile: response.data, retryable429: false };
     } catch (error) {
-      lastError = error as AxiosError;
-      
-      if (attempt === RETRIES) {
-        return await handleApiError(lastError, 'getUserByUsername', username);
+      const axiosErr = error as AxiosError;
+      lastError = axiosErr;
+      if (axiosErr?.response?.status === 429) {
+        saw429 = true;
       }
-      
+
+      if (attempt === RETRIES) {
+        await handleApiError(axiosErr, 'getUserByUsername', username);
+        return { profile: null, retryable429: saw429 };
+      }
+
       const delayMs = HIKER_REQUEST_DELAY_MS * attempt;
       console.warn(`Attempt ${attempt} failed for ${username}, retrying in ${delayMs}ms...`);
       await sleep(delayMs);
     }
   }
-  
-  return null;
+
+  return { profile: null, retryable429: saw429 };
 }
 
 // Find or create OrianeUser record
@@ -442,16 +468,22 @@ async function saveProfile(profileData: HikerUserProfile, orianeUserId: number):
 
 // Process a single profile
 async function processProfile(username: string): Promise<ProfileProcessingResult> {
-  console.log(`Processing profile for username: ${username}`);
+  const cleaned = sanitizeUsername(username);
+  if (!cleaned) {
+    console.warn(`Skipping invalid username format: ${username}`);
+    return { username, success: false, error: 'invalid_username_format' };
+  }
+  console.log(`Processing profile for username: ${cleaned}`);
   
   try {
     // Fetch profile from Hiker API
-    const profileData = await getUserByUsername(username);
+    const { profile: profileData, retryable429 } = await getUserByUsername(cleaned);
     if (!profileData) {
       return {
         username,
         success: false,
-        error: 'Profile not found or API error'
+        error: retryable429 ? 'rate_limited' : 'Profile not found or API error',
+        retryable429
       };
     }
     
@@ -493,31 +525,84 @@ async function processProfile(username: string): Promise<ProfileProcessingResult
   }
 }
 
-// Parse event from different sources (API Gateway, SQS, direct)
-function parseEvent(event: any): { usernames: string[] } | null {
+// Helper: upload audit JSON to S3 (returns s3 url or null)
+async function uploadAuditJsonToS3(key: string, payload: any): Promise<string | null> {
   try {
-    // Direct event with usernames array
-    if (event.usernames && Array.isArray(event.usernames)) {
-      return { usernames: event.usernames };
-    }
-    
+    const uploadCommand = new PutObjectCommand({
+      Bucket: S3_BUCKET,
+      Key: key,
+      Body: JSON.stringify(payload, null, 2),
+      ContentType: 'application/json',
+      CacheControl: 'max-age=600',
+      Metadata: { dataType: 'audit' }
+    });
+    await s3Client.send(uploadCommand);
+    return `https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/${key}`;
+  } catch (e: any) {
+    console.error('Failed to upload audit JSON to S3:', e.message);
+    return null;
+  }
+}
+
+// Parse event from different sources (API Gateway, SQS, direct)
+function parseEvent(event: any): { usernames: string[]; invalid: string[] } | null {
+  try {
+    const collected: string[] = [];
+    const invalid: string[] = [];
+
+    const addName = (v: any) => {
+      if (typeof v === 'string') {
+        const cleaned = sanitizeUsername(v);
+        if (cleaned) collected.push(cleaned); else invalid.push(v as string);
+      } else if (v != null) {
+        invalid.push(String(v));
+      }
+    };
+
+    const addArray = (arr: any) => {
+      if (Array.isArray(arr)) {
+        for (const v of arr) addName(v);
+      }
+    };
+
+    // Direct event with usernames or username
+    if (event.usernames && Array.isArray(event.usernames)) addArray(event.usernames);
+    if (typeof event.username === 'string') addName(event.username);
+
     // API Gateway event - parse body
     if (event.body) {
-      const parsed = JSON.parse(event.body);
-      if (parsed.usernames && Array.isArray(parsed.usernames)) {
-        return { usernames: parsed.usernames };
+      try {
+        const parsed = JSON.parse(event.body);
+        if (parsed) {
+          if (Array.isArray(parsed.usernames)) addArray(parsed.usernames);
+          if (typeof parsed.username === 'string') addName(parsed.username);
+        }
+      } catch {
+        // body might be a raw username string
+        addName(event.body);
       }
     }
-    
-    // SQS event - parse from Records
-    if (event.Records && event.Records.length > 0) {
-      const parsed = JSON.parse(event.Records[0].body);
-      if (parsed.usernames && Array.isArray(parsed.usernames)) {
-        return { usernames: parsed.usernames };
+
+    // SQS event - iterate all Records
+    if (Array.isArray(event.Records)) {
+      for (const rec of event.Records) {
+        const body = rec?.body;
+        if (!body) continue;
+        try {
+          const parsed = JSON.parse(body);
+          if (parsed) {
+            if (Array.isArray(parsed.usernames)) addArray(parsed.usernames);
+            if (typeof parsed.username === 'string') addName(parsed.username);
+          }
+        } catch {
+          // body may just be a string username
+          addName(body);
+        }
       }
     }
-    
-    return null;
+
+    if (collected.length === 0 && invalid.length === 0) return null;
+    return { usernames: collected, invalid };
   } catch (error) {
     console.error('Error parsing event:', error);
     return null;
@@ -525,58 +610,149 @@ function parseEvent(event: any): { usernames: string[] } | null {
 }
 
 // Main Lambda handler
-export const handler = async (event: any): Promise<any> => {
+export const handler = async (event: any, context?: any): Promise<any> => {
   console.log('Instagram Handles Lambda started');
-  
-  // Parse usernames from different event types
+
+  // Special handling for SQS events to support partial batch failures (retry on 429)
+  if (Array.isArray(event?.Records)) {
+    const batchItemFailures: { itemIdentifier: string }[] = [];
+
+    for (const rec of event.Records) {
+      const msgId = rec.messageId;
+      let body = rec.body;
+      let usernames: string[] = [];
+      try {
+        const parsed = JSON.parse(body);
+        if (Array.isArray(parsed?.usernames)) usernames = parsed.usernames;
+        else if (typeof parsed?.username === 'string') usernames = [parsed.username];
+        else if (typeof parsed === 'string') usernames = [parsed];
+      } catch {
+        if (typeof body === 'string' && body.trim().length > 0) usernames = [body.trim()];
+      }
+
+      // sanitation + minimal filtering and cap per record
+      const invalid: string[] = [];
+      usernames = usernames
+        .filter((u: any) => typeof u === 'string' && u.trim().length > 0)
+        .map((u: string) => {
+          const cleaned = sanitizeUsername(u);
+          if (!cleaned) invalid.push(u);
+          return cleaned;
+        })
+        .filter((u: string | null): u is string => !!u);
+
+      if (invalid.length > 0) {
+        console.warn(`Record ${msgId}: skipped invalid usernames count=${invalid.length} sample=[${invalid.slice(0,5).join(', ')}]`);
+      }
+
+      const maxUsernames = 1000;
+      if (usernames.length > maxUsernames) {
+        console.warn(`Dropped due to cap (>1000) for record ${msgId}: count=${usernames.length - maxUsernames}`);
+        usernames = usernames.slice(0, maxUsernames);
+      }
+
+      let anyRetryable429 = false;
+      for (const u of usernames) {
+        const r = await processProfile(u);
+        if (!r.success && r.retryable429) anyRetryable429 = true;
+      }
+
+      if (anyRetryable429) {
+        batchItemFailures.push({ itemIdentifier: msgId });
+      }
+    }
+
+    // Return SQS partial batch failures format
+    return { batchItemFailures };
+  }
+
+  // Parse usernames from different event types (API/direct)
   const parsedEvent = parseEvent(event);
-  const usernames = parsedEvent?.usernames || [];
-  
-  console.log(`Processing ${usernames.length} usernames: [${usernames.slice(0, 5).join(', ')}${usernames.length > 5 ? '...' : ''}]`);
-  
-  if (!usernames || !Array.isArray(usernames) || usernames.length === 0) {
+  const allInputs = parsedEvent?.usernames || [];
+  const invalidInputs = parsedEvent?.invalid || [];
+
+  console.log(`Processing ${allInputs.length} usernames: [${allInputs.slice(0, 5).join(', ')}${allInputs.length > 5 ? '...' : ''}]`);
+
+  if (!allInputs || !Array.isArray(allInputs) || allInputs.length === 0) {
     return {
       statusCode: 400,
-      body: JSON.stringify({
-        error: 'Invalid input: usernames array is required'
-      })
+      body: JSON.stringify({ error: 'Invalid input: usernames array is required' })
     };
   }
 
-  // Validate usernames - filter out empty strings and invalid usernames
-  const validUsernames = usernames.filter(username => 
-    typeof username === 'string' && 
-    username.trim().length > 0 && 
-    username.trim().length <= 30 && // Instagram username max length
-    /^[a-zA-Z0-9._]+$/.test(username.trim()) // Instagram username pattern
-  );
+  // Apply sanitation/validation for API/direct mode as well
+  const sanitized: string[] = [];
+  const newlyInvalid: string[] = [];
+  for (const u of allInputs) {
+    const cleaned = typeof u === 'string' ? sanitizeUsername(u) : null;
+    if (cleaned) sanitized.push(cleaned); else newlyInvalid.push(String(u));
+  }
+  const validUsernames = sanitized;
+  const filteredInvalid = newlyInvalid.length + invalidInputs.length;
 
   // Limit processing to prevent memory issues (max 1000 usernames per invocation)
   const maxUsernames = 1000;
+  let droppedDueToCap = 0;
+  let droppedUsernames: string[] = [];
   if (validUsernames.length > maxUsernames) {
+    droppedUsernames = validUsernames.slice(maxUsernames);
+    droppedDueToCap = droppedUsernames.length;
     console.warn(`Limiting processing to ${maxUsernames} usernames (received ${validUsernames.length})`);
-    validUsernames.splice(maxUsernames);
   }
 
-  if (validUsernames.length === 0) {
+  // Audit: log invalid inputs explicitly and write to S3
+  if (filteredInvalid > 0 || droppedDueToCap > 0) {
+    const reqId = context?.awsRequestId || `${Date.now()}`;
+    const audit: any = {
+      requestId: reqId,
+      timestamps: new Date().toISOString(),
+      totals: {
+        received: allInputs.length,
+        filtered_invalid: filteredInvalid,
+        dropped_due_to_cap: droppedDueToCap
+      },
+      samples: {
+        invalid_first_20: (invalidInputs.concat(newlyInvalid)).slice(0, 20),
+        dropped_first_20: droppedUsernames.slice(0, 20)
+      }
+    };
+
+    // Log invalid usernames explicitly in chunks
+    if (invalidInputs.length > 0) {
+      console.warn(`Invalid usernames (non-string/empty), count=${invalidInputs.length}`);
+      for (let i = 0; i < invalidInputs.length; i += 100) {
+        console.warn(`Invalid usernames chunk [${i}-${Math.min(i + 100, invalidInputs.length)}): ${invalidInputs.slice(i, i + 100).join(', ')}`);
+      }
+    }
+
+    if (droppedDueToCap > 0) {
+      console.warn(`Dropped due to cap (>${maxUsernames}): count=${droppedDueToCap}`);
+      for (let i = 0; i < droppedUsernames.length; i += 100) {
+        console.warn(`Dropped usernames chunk [${i}-${Math.min(i + 100, droppedUsernames.length)}): ${droppedUsernames.slice(i, i + 100).join(', ')}`);
+      }
+    }
+
+    // Upload detailed audit payload
+    const key = `audit/handles/${reqId}.json`;
+    await uploadAuditJsonToS3(key, { ...audit, invalid_usernames: invalidInputs, dropped_usernames: droppedUsernames });
+  }
+
+  // Apply cap to the list we will actually process
+  const toProcess = validUsernames.slice(0, Math.min(validUsernames.length, maxUsernames));
+
+  if (toProcess.length === 0) {
     return {
       statusCode: 400,
-      body: JSON.stringify({
-        error: 'Invalid input: no valid usernames provided'
-      })
+      body: JSON.stringify({ error: 'Invalid input: no valid usernames provided' })
     };
   }
 
-  if (validUsernames.length !== usernames.length) {
-    console.warn(`Filtered out ${usernames.length - validUsernames.length} invalid usernames`);
-  }
-  
   const startTime = Date.now();
   const results: ProfileProcessingResult[] = [];
   
   try {
     // Process profiles with concurrency control
-    const allUsernames = validUsernames;
+    const allUsernames = toProcess;
     const profileResults: ProfileProcessingResult[] = [];
     
     // Process usernames in chunks to respect concurrency limits
@@ -602,11 +778,12 @@ export const handler = async (event: any): Promise<any> => {
       body: JSON.stringify({
         message: 'Profile processing completed',
         summary: {
-          total: validUsernames.length,
+          total: toProcess.length,
           successful: successCount,
           failed: failureCount,
           processingTimeMs: processingTime,
-          filtered: usernames.length - validUsernames.length
+          filtered_invalid: filteredInvalid,
+          dropped_due_to_cap: droppedDueToCap
         },
         results: results
       })
