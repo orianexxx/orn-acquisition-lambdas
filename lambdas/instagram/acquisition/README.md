@@ -217,10 +217,6 @@ instagram/
 │   ├── comments.json         # All comments with pagination metadata
 │   ├── video.mp4            # Downloaded video file
 │   └── thumbnail.jpg        # Video thumbnail
-└── acquisition/
-    └── {userId}/
-        └── collections/
-            └── {timestamp}_page_{pageId}_metadata.json  # Full API responses
 ```
 
 ---
