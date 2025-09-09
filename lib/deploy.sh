@@ -127,66 +127,8 @@ push_to_ecr() {
     fi
     
     success_message "Image pushed to ECR successfully!"
-}
-
-# Update Lambda code to new image, publish version, and perform canary rollout on alias
-rollout_lambda_version() {
-    local lambda_path="$1"
-    local image_name="$2"
-
-    local function_name=$(get_function_name "$lambda_path")
-    local alias_name=$(get_alias_name "$lambda_path")
-    local canary_weight=$(get_canary_weight "$lambda_path")
-    local canary_wait=$(get_canary_wait_seconds "$lambda_path")
-
-    local ecr_repo="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${image_name}:latest"
-
-    info_message "Updating Lambda function code for ${function_name} to image: ${ecr_repo}"
-    if ! aws lambda update-function-code --function-name "$function_name" --image-uri "$ecr_repo" >/dev/null; then
-        handle_error "Failed to update Lambda code for ${function_name}"
-    fi
-
-    info_message "Publishing new Lambda version for ${function_name}"
-    local new_version
-    if ! new_version=$(aws lambda publish-version --function-name "$function_name" --query Version --output text); then
-        handle_error "Failed to publish new version for ${function_name}"
-    fi
-    success_message "Published version ${new_version} for ${function_name}"
-
-    # Check if alias exists
-    local current_version
-    if current_version=$(aws lambda get-alias --function-name "$function_name" --name "$alias_name" --query FunctionVersion --output text 2>/dev/null); then
-        info_message "Alias '${alias_name}' currently points to version ${current_version}"
-        info_message "Starting canary rollout: ${canary_weight} to v${new_version} for ${canary_wait}s"
-        # Keep primary on current version, shift partial traffic to new version
-        if ! aws lambda update-alias \
-            --function-name "$function_name" \
-            --name "$alias_name" \
-            --function-version "$current_version" \
-            --routing-config "AdditionalVersionWeights={${new_version}=${canary_weight}}" >/dev/null; then
-            handle_error "Failed to set alias routing for canary rollout"
-        fi
-        success_message "Canary routing configured"
-
-        info_message "Waiting ${canary_wait}s before promotion..."
-        sleep "$canary_wait"
-
-        info_message "Promoting alias '${alias_name}' to 100% version ${new_version}"
-        if ! aws lambda update-alias \
-            --function-name "$function_name" \
-            --name "$alias_name" \
-            --function-version "$new_version" \
-            --routing-config '{}'>/dev/null; then
-            handle_error "Failed to promote alias to new version"
-        fi
-        success_message "Alias '${alias_name}' now points to version ${new_version}"
-    else
-        info_message "Alias '${alias_name}' not found. Creating alias to new version ${new_version}"
-        if ! aws lambda create-alias --function-name "$function_name" --name "$alias_name" --function-version "$new_version" --description "live alias with provisioned concurrency" >/dev/null; then
-            handle_error "Failed to create alias '${alias_name}' for ${function_name}"
-        fi
-        success_message "Alias '${alias_name}' created at version ${new_version}"
-    fi
+    info_message "Image: ${ecr_repo}:latest"
+    info_message "Digest: $(docker inspect --format='{{index .RepoDigests 0}}' "${ecr_repo}:latest" 2>/dev/null | cut -d'@' -f2 || echo 'N/A')"
 }
 
 # Main deployment function
@@ -215,13 +157,7 @@ deploy_lambda() {
     
     # Push to ECR
     push_to_ecr "$image_name"
-
-    # Roll out new Lambda version via alias canary
-    rollout_lambda_version "$lambda_path" "$image_name"
     
     # Clean up
     cleanup
-    
-    success_message "Deployment completed successfully!"
-    info_message "Image: ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${image_name}:latest"
 }
